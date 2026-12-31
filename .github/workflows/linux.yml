@@ -36,3 +36,5 @@ jobs:
         run: make integration
       - name: Live tiering and concurrent FUSE workload
         run: make stress
+      - name: Application start and random read measurements
+        run: make bench-mount

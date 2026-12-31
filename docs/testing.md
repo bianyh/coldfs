@@ -10,6 +10,7 @@ make test
 make race
 make integration
 make stress
+make bench-mount
 python3 scripts/benchmark.py --mib 256
 ```
 
@@ -19,6 +20,7 @@ python3 scripts/benchmark.py --mib 256
 - 可用 `go test ./internal/guard -fuzz=FuzzValidName -fuzztime=30s` 对路径组件做额外的随机测试。
 - `scripts/mount_test.py` 先检查解释器、Python 源模块、原生扩展和数据文件确实有压缩块，再从挂载目录启动 Python 并确认加载了同目录里的扩展。还测试了 mmap 共享写、跨块更新、fsync、并发追加、锁、目录翻页、软硬链接、截断、只读挂载、noexec、SIGKILL 后卸载重挂及导出。
 - `scripts/stress_test.py` 通过 `manage` 导入并挂载，确认跨块随机读取和自动展开热文件。4 个线程在 48 个文件上累计执行 480 轮读写，包含截断、硬链接、持有文件描述符时替换同名文件。后台每轮扫描间隔 1 秒。每轮操作都与独立的内存模型比较，最后卸载、校验并逐字节比对导出的文件。
+- `scripts/mount_benchmark.py` 对比普通目录、未压缩只读挂载和压缩只读挂载，按顺序执行。每组从各自的目录启动 Python，加载其中的源模块和原生扩展。分别报告第一次启动以及之后 20 次的中位数和 p95。随机读测试使用一个 16 MiB 文件，每个 128 KiB 块由一段不同的伪随机 32 KiB 数据重复 4 次构成。按固定的乱序在每块中读取 4 KiB，再重复一轮。测试检查所有读取内容，并核实解释器和两个模块各有压缩块、数据文件的 128 个块全部压缩。请设置 `TMPDIR` 指向允许执行的本地文件系统。
 
 ## 参考结果
 

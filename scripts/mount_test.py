@@ -69,6 +69,20 @@ def status(store):
     return json.loads(cli("status", store, "--json"))
 
 
+def compressed_counts(store, names):
+    """Count compressed mappings for each file in the root of an offline store."""
+    counts = {}
+    with contextlib.closing(sqlite3.connect(f"{store.as_uri()}/coldfs.db?mode=ro", uri=True)) as db:
+        for name in names:
+            count, = db.execute("""SELECT count(*) FROM entries e
+                JOIN blocks b ON b.ino=e.child JOIN objects o ON b.object=o.id
+                WHERE e.parent=1 AND e.name=? AND codec>0""", (os.fsencode(name),)).fetchone()
+            if not count:
+                raise AssertionError(f"expected compressed blocks in {name}")
+            counts[name] = count
+    return counts
+
+
 def check_lock(path, method):
     with path.open("r+b") as fp:
         getattr(fcntl, method)(fp, fcntl.LOCK_EX)
@@ -189,12 +203,7 @@ def run(base):
         eventually(lambda: status(store)["live"]["last_report"]["compressed"] > 0, 60)
         proc.terminate()
         assert proc.wait(timeout=15) == 0
-    with contextlib.closing(sqlite3.connect(f"{store.as_uri()}/coldfs.db?mode=ro", uri=True)) as db:
-        for name in ["python", extension.name, "data", "sample.py"]:
-            count, = db.execute("""SELECT count(*) FROM entries e
-                JOIN blocks b ON b.ino=e.child JOIN objects o ON b.object=o.id
-                WHERE e.name=? AND codec>0""", (os.fsencode(name),)).fetchone()
-            assert count, f"expected compressed blocks in {name}"
+    compressed_counts(store, ["python", extension.name, "data", "sample.py"])
     with mounted(store, view, "--no-scan"):
         exercise(view, original)
 

@@ -126,6 +126,7 @@ make race
 make integration  # 需要系统允许 FUSE 挂载
 make stress       # 挂载后并发读写和自动冷热转换
 make bench
+make bench-mount  # 对比普通目录、未压缩挂载和压缩挂载
 ```
 
 [MIT](LICENSE) · 贡献前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。

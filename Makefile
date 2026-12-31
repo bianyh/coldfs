@@ -4,7 +4,7 @@ VERSION ?= $(shell git describe --always --dirty --tags 2>/dev/null || echo dev)
 TAGS := sqlite_omit_load_extension
 export CGO_ENABLED := 1
 
-.PHONY: all build test race lint integration stress bench clean
+.PHONY: all build test race lint integration stress bench bench-mount clean
 all: build
 
 build:
@@ -31,6 +31,9 @@ stress: build
 
 bench: build
 	$(PYTHON) scripts/benchmark.py
+
+bench-mount: build
+	$(PYTHON) -B scripts/mount_benchmark.py bin/coldfs
 
 clean:
 	rm -f bin/coldfs

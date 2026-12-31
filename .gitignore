@@ -15,6 +15,7 @@ coverage.*
 /coldfs-bench-*/
 /coldfs-integration-*/
 /coldfs-stress-*/
+/coldfs-latency-*/
 *.db
 *.db-*
 *.sock
