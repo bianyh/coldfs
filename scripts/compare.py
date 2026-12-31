@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -27,11 +28,13 @@ SEED = 20261231
 STANDARD = ("archive", "bytes", "database", "encoding", "fmt", "html", "io",
             "net", "os", "strings", "testing", "text", "time")
 ENGINES = ["coldfs", "coldfs-shift", "squashfs", "dwarfs", "dwarfs-128k", "tar-zstd"]
+EXTRA = ["dwarfs-wide", "tar-zstd-long", "restic"]
 
 
-def run(*command):
-    proc = subprocess.run(command, capture_output=True, timeout=1800,
-                          env={**os.environ, "LC_ALL": "C", "GOMAXPROCS": "1"})
+def run(*command, cwd=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RESTIC_")}
+    proc = subprocess.run(command, capture_output=True, timeout=1800, cwd=cwd,
+                          env={**env, "LC_ALL": "C", "GOMAXPROCS": "1"})
     if proc.returncode:
         message = (proc.stderr + proc.stdout).decode(errors="replace")[-2000:]
         raise RuntimeError(f"{command[0]} exited {proc.returncode} {message}")
@@ -136,15 +139,19 @@ def version(engine, binary):
         return next(x for x in run("mkdwarfs", "-H").splitlines() if x.startswith("mkdwarfs ("))
     if engine == "squashfs":
         return run("mksquashfs", "-version").splitlines()[0]
-    if engine == "tar-zstd":
+    if engine.startswith("tar-zstd"):
         return run("tar", "--version").splitlines()[0] + " / " + run("zstd", "-V").strip()
+    if engine == "restic":
+        return run("restic", "version").splitlines()[0]
+    if engine == "btrfs-duperemove":
+        return version("btrfs", binary) + " / " + run("duperemove", "--version").strip()
     return run("btrfs", "--version").strip()
 
 
 @contextmanager
 def measure(box, engine, binary, src):
     image, out = box / "image", box / "extracted"
-    before = btrfs_usage(box) if engine == "btrfs" else None
+    before = btrfs_usage(box) if engine.startswith("btrfs") else None
     start = time.monotonic()
     if engine.startswith("coldfs"):
         run(binary, "init", image, *(["--align-shifts"] if engine == "coldfs-shift" else []))
@@ -153,13 +160,29 @@ def measure(box, engine, binary, src):
         run("mksquashfs", src, image, "-comp", "zstd", "-Xcompression-level", "6",
             "-b", str(BLOCK), "-processors", "1", "-noappend", "-no-progress", "-quiet")
     elif engine.startswith("dwarfs"):
-        flags = ["-S", "17", "-C", "zstd:level=6"] if engine == "dwarfs-128k" else []
+        flags = {"dwarfs-128k": ["-S", "17", "-C", "zstd:level=6"],
+                 "dwarfs-wide": ["-B", "8"]}.get(engine, [])
         run("mkdwarfs", "-i", src, "-o", image, "-N", "1", "--no-progress", *flags)
-    elif engine == "tar-zstd":
+    elif engine.startswith("tar-zstd"):
+        zstd = "zstd -6 --single-thread" + (" --long=27" if engine == "tar-zstd-long" else "")
         run("tar", "--sort=name", "--format=gnu", "--numeric-owner",
-            "-I", "zstd -6 --single-thread", "-cf", image, "-C", src, ".")
-    elif engine == "btrfs":
+            "-I", zstd, "-cf", image, "-C", src, ".")
+    elif engine == "restic":
+        # Use an independent local repository per trial. Its key and cache
+        # must never touch any existing repository or user configuration.
+        password = box / "password"
+        with password.open("x") as file:
+            file.write(secrets.token_hex(32))
+        cmd = ["restic", "--repo", image, "--no-cache", "--quiet",
+               "--password-file", password, "--compression", "auto"]
+        run(*cmd, "init", "--repository-version", "2")
+        run(*cmd, "backup", "--host", "coldfs-fixture", ".", cwd=src)
+    elif engine.startswith("btrfs"):
         shutil.copytree(src, image, copy_function=shutil.copyfile)
+        if engine == "btrfs-duperemove":
+            run("btrfs", "filesystem", "sync", box)
+            run("duperemove", "-dr", "-b", str(BLOCK), "--io-threads=1", "--cpu-threads=1",
+                "--dedupe-options=partial", image)
     else:
         raise ValueError(engine)
     if image.is_file():
@@ -184,10 +207,12 @@ def measure(box, engine, binary, src):
     elif engine.startswith("dwarfs"):
         out.mkdir()
         run("dwarfsextract", "-n", "1", "-i", image, "-o", out)
-    elif engine == "tar-zstd":
+    elif engine.startswith("tar-zstd"):
         out.mkdir()
         run("tar", "-I", "zstd", "-xf", image, "-C", out)
-    elif engine == "btrfs":
+    elif engine == "restic":
+        run(*cmd, "restore", "latest", "--target", out)
+    elif engine.startswith("btrfs"):
         # Read all bytes through the kernel view. No export is needed.
         out = image
     if not after:
@@ -207,13 +232,18 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--go-src", type=Path, help="include selected .go files under GOROOT/src")
     parser.add_argument("--btrfs-only", type=Path, help="separate dedicated volume (measure only Btrfs)")
-    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
+    parser.add_argument("--engines", nargs="+", choices=ENGINES+EXTRA, default=ENGINES)
+    parser.add_argument("--duperemove", action="store_true", help="also measure Btrfs with offline dedupe")
     opts = parser.parse_args()
     if opts.runs <= 0 or opts.mib < 4 or opts.mib % 4:
         parser.error("use positive runs and a positive multiple of 4 MiB")
+    if opts.duperemove and not opts.btrfs_only:
+        parser.error("--duperemove requires a dedicated --btrfs-only volume")
+    if len(set(opts.engines)) != len(opts.engines):
+        parser.error("duplicate engine")
     binary = opts.binary.resolve()
     if opts.btrfs_only:
-        opts.engines = ["btrfs"]
+        opts.engines = ["btrfs", "btrfs-duperemove"] if opts.duperemove else ["btrfs"]
         volume = opts.btrfs_only.resolve(strict=True)
         if volume == Path("/") or not os.path.ismount(volume) or volume.stat().st_uid != os.geteuid():
             parser.error("specify an owned, dedicated Btrfs mount point")
