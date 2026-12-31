@@ -71,6 +71,8 @@ class Recovery(unittest.TestCase):
         os.link(path, self.src / "link")
         (self.src / "symbol").symlink_to("link")
         os.setxattr(path, "user.note", b"ok")
+        os.setxattr(path, b"user.\xff", b"binary name")
+        (self.src / os.fsdecode(b"\xff")).write_bytes(b"raw filename")
         with (self.src / "zero").open("wb") as f:
             f.truncate(1 << 30)
         run("init", self.db)
@@ -80,16 +82,27 @@ class Recovery(unittest.TestCase):
         subprocess.run([sys.executable, "-I", "-S", RECOVER, self.db, self.out], check=True)
         self.assertTrue((self.out / "原始").samefile(self.out / "link"))
         self.assertEqual(os.getxattr(self.out / "link", "user.note"), b"ok")
+        self.assertEqual(os.getxattr(self.out / "link", b"user.\xff"), b"binary name")
+        self.assertEqual((self.out / os.fsdecode(b"\xff")).read_bytes(), b"raw filename")
         self.assertEqual((self.out / "zero").stat().st_size, 1 << 30)
         self.assertEqual((self.out / "symbol").read_bytes(), self.raw)
 
     def test_recovery_refuses_damaged_block(self):
+        self.check_damaged("UPDATE objects SET payload=zeroblob(length(payload))")
+
+    def test_recovery_refuses_damaged_namespace(self):
+        self.check_damaged("UPDATE nodes SET links=0 WHERE ino<>1")
+
+    def test_recovery_refuses_damaged_allocation(self):
+        self.check_damaged("UPDATE nodes SET allocated=0 WHERE ino<>1")
+
+    def check_damaged(self, sql):
         (self.src / "bad").write_bytes(self.raw)
         run("init", self.db)
         run("import", self.db, self.src)
         con = sqlite3.connect(self.db / "coldfs.db")
         with con:
-            con.execute("UPDATE objects SET payload=zeroblob(length(payload))")
+            con.execute(sql)
         con.close()
         for command in ([sys.executable, RECOVER, self.db, self.out], [BIN, "export", self.db, self.out]):
             result = subprocess.run(command, capture_output=True)

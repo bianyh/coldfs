@@ -107,6 +107,16 @@ def extract_v2(src, dest):
                 "incomplete import; resume it before extracting")
         require(db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",), "invalid database")
         require(not db.execute("PRAGMA foreign_key_check").fetchone(), "broken foreign keys")
+        require(db.execute("SELECT 1 FROM nodes WHERE ino=1 AND mode&61440=16384 AND links=1").fetchone(),
+                "missing or invalid root")
+        require(not db.execute("""SELECT 1 FROM entries e JOIN nodes p ON p.ino=e.parent
+                WHERE p.mode&61440<>16384 OR e.child=1 LIMIT 1""").fetchone(), "invalid directory entry")
+        require(not db.execute("""SELECT 1 FROM nodes n WHERE
+                links<>(ino=1)+(SELECT count(*) FROM entries WHERE child=n.ino)
+                OR (mode&61440=16384 AND links>1) LIMIT 1""").fetchone(), "invalid link count")
+        require(not db.execute("""SELECT 1 FROM nodes n WHERE allocated<>coalesce(
+                (SELECT sum(length(payload)) FROM blocks JOIN objects ON object=id
+                    WHERE blocks.ino=n.ino),0) LIMIT 1""").fetchone(), "invalid allocation count")
         seen_dirs, links = set(), {}
 
         def visit(ino, path):
@@ -130,6 +140,8 @@ def extract_v2(src, dest):
                             "invalid path component")
                     visit(child, path / os.fsdecode(name))
             elif stat.S_ISLNK(mode):
+                require(0 < size < 4096 and len(target) == size and b"\0" not in target,
+                        "invalid symlink target")
                 os.symlink(target, path)
             elif stat.S_ISREG(mode):
                 query = """SELECT b.idx,o.digest,o.raw_size,o.codec,o.payload
@@ -148,8 +160,11 @@ def extract_v2(src, dest):
                     os.fsync(out.fileno())
             else:
                 raise ValueError("unexpected type")
-            for name, value in db.execute("SELECT name,value FROM xattrs WHERE ino=?", (ino,)):
-                require(name.startswith("user."), "invalid attribute")
+            # Linux attribute names, like directory entries, may contain
+            # bytes that cannot be decoded as UTF-8.
+            for name, value in db.execute("SELECT CAST(name AS BLOB),value FROM xattrs WHERE ino=?", (ino,)):
+                require(name.startswith(b"user.") and 5 < len(name) <= 255 and b"\0" not in name,
+                        "invalid attribute")
                 os.setxattr(path, name, value, follow_symlinks=False)
             apply(path, mode, atime, mtime)
 
