@@ -1,0 +1,37 @@
+{
+  "tiers": [
+    {
+      "days": 7,
+      "level": 1
+    },
+    {
+      "days": 30,
+      "level": 6
+    },
+    {
+      "days": 90,
+      "level": 12
+    }
+  ],
+  "min_kib": 1024,
+  "min_gain_percent": 10,
+  "hot_opens": 3,
+  "exclude_names": [
+    "*.db",
+    "*.db-*",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.sqlite-*",
+    "*.sqlite3-*",
+    "*.qcow2",
+    "*.vmdk",
+    "*.vdi",
+    "*.swap",
+    "*.swp"
+  ],
+  "pressure": true,
+  "reserve_mib": 512,
+  "mib_per_second": 32,
+  "interval_seconds": 21600,
+  "cache_mib": 64
+}

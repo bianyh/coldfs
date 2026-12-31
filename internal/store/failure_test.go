@@ -1,0 +1,109 @@
+package store
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestSQLiteFull(t *testing.T) {
+	s := fresh(t)
+	s.db.SetMaxOpenConns(1)
+	id := file(t, s, "keep")
+	must(t, s.Write(id, []byte("keep"), 0))
+	var pages int
+	must(t, s.db.QueryRow("PRAGMA page_count").Scan(&pages))
+	_, err := s.db.Exec("PRAGMA max_page_count=1")
+	must(t, err)
+	payload := make([]byte, BlockSize*4)
+	rand.Read(payload)
+	err = s.Write(id, payload, 0)
+	if Errno(err) != syscall.ENOSPC {
+		t.Fatalf("max_page_count=%d, error=%v", pages, err)
+	}
+	content(t, s, id, []byte("keep"))
+	_, err = s.Check(t.Context())
+	must(t, err)
+}
+
+func TestProtectionAndReserve(t *testing.T) {
+	s := fresh(t)
+	id := file(t, s, "a")
+	data := bytes.Repeat([]byte{7}, BlockSize)
+	must(t, s.Write(id, data, 0))
+	p := immediate()
+	p.ReserveMiB = MaxSize >> 20
+	if _, err := s.Scan(t.Context(), p, ScanOptions{}); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatal(err)
+	}
+	content(t, s, id, data)
+	if err := s.Export(t.Context(), filepath.Join(s.Dir, "danger")); err == nil {
+		t.Fatal("nested export was allowed")
+	}
+	if err := os.Link(filepath.Join(s.Dir, dbName), filepath.Join(t.TempDir(), "extra")); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := Inspect(s.Dir); err == nil {
+		other.Close()
+		t.Fatal("hardlinked database allowed")
+	}
+}
+
+func TestOldColdNewWarm(t *testing.T) {
+	s := fresh(t)
+	id := file(t, s, "a")
+	data := bytes.Repeat([]byte{11}, BlockSize)
+	must(t, s.Write(id, data, 0))
+	p := DefaultPolicy()
+	p.MinKiB = 1
+	p.ReserveMiB = 0
+	if r := scan(t, s, p); r.Candidates != 0 {
+		t.Fatal(r)
+	}
+	old := time.Now().Add(-100 * day).UnixNano()
+	_, err := s.db.Exec("UPDATE nodes SET last_use=?,mtime=? WHERE ino=?", old, old, id)
+	must(t, err)
+	if r := scan(t, s, p); r.Compressed != 1 {
+		t.Fatal(r)
+	}
+	for range p.HotOpens {
+		s.MarkUsed(id, true, true)
+	}
+	if r := scan(t, s, p); r.Promoted != 1 {
+		t.Fatal(r)
+	}
+	content(t, s, id, data)
+}
+func TestParallelScanAndWrite(t *testing.T) {
+	s := fresh(t)
+	id := file(t, s, "data")
+	data := make([]byte, BlockSize*5)
+	for i := range data {
+		data[i] = byte(i/BlockSize + 1)
+	}
+	must(t, s.Write(id, data, 0))
+	done := make(chan error)
+	go func() {
+		for range 10 {
+			if _, err := s.Scan(t.Context(), immediate(), ScanOptions{}); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for i := range 50 {
+		pos := i * 9973
+		must(t, s.Write(id, []byte{byte(i)}, int64(pos)))
+		data[pos] = byte(i)
+	}
+	must(t, <-done)
+	content(t, s, id, data)
+	_, err := s.Check(t.Context())
+	must(t, err)
+}
