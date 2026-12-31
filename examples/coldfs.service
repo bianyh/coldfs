@@ -1,0 +1,17 @@
+# Optional user unit. Adjust paths and create the private store and empty
+# mountpoint first. Never run this unit as a system service or as root.
+[Unit]
+Description=ColdFS data mount
+ConditionPathIsDirectory=%h/cold-store
+ConditionPathIsDirectory=%h/cold-view
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/bin/coldfs mount %h/cold-store %h/cold-view --config %h/cold-policy.json
+KillSignal=SIGTERM
+TimeoutStopSec=infinity
+Restart=no
+
+[Install]
+WantedBy=default.target

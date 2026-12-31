@@ -8,3 +8,15 @@ __pycache__/
 *.sqlite*
 coverage.*
 /bench-results/
+
+/demo.*/
+/my-policy.json
+/report.html
+/coldfs-bench-*/
+/coldfs-integration-*/
+*.db
+*.db-*
+*.sock
+*.ext4
+/.coldfs-stage-*/
+/.coldfs-recovery-*/
