@@ -131,8 +131,10 @@ def exercise(view, original):
     assert "user.flag" in os.listxattr(f)
     assert os.getxattr(f, "user.flag") == b"ok"
     os.removexattr(f, "user.flag")
-    os.chmod(f, 0o640)
-    assert f.stat().st_mode & 0o777 == 0o640
+    os.chmod(f, 0o400)
+    assert f.stat().st_mode & 0o777 == 0o400
+    os.chmod(f, 0o600)
+    assert f.stat().st_mode & 0o777 == 0o600
     for method in ("flock", "lockf"):
         check_lock(f, method)
     with f.open("rb", buffering=0) as fp:
