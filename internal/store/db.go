@@ -1,4 +1,4 @@
-// Package store implements the ColdFS v2 transaction and storage format.
+// Package store implements the ColdFS transaction and storage format.
 package store
 
 import (
@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	BlockSize            = 128 << 10
-	MaxSize              = 1 << 60
-	Root          uint64 = 1
-	dbName               = "coldfs.db"
-	schemaVersion        = 2
-	applicationID        = 0x43465332
+	BlockSize             = 128 << 10
+	MaxSize               = 1 << 60
+	Root           uint64 = 1
+	dbName                = "coldfs.db"
+	schemaVersion         = 2
+	shiftedVersion        = 3
+	applicationID         = 0x43465332
 )
 
 //go:embed schema.sql
@@ -39,6 +40,7 @@ var (
 )
 
 type Store struct {
+	format  int
 	Dir     string
 	db      *sql.DB
 	lock    *os.File
@@ -66,7 +68,11 @@ type use struct {
 }
 
 // Init never reuses a directory or opens an existing DB with mode=rwc.
-func Init(path string) error {
+func Init(path string) error { return InitWithLayout(path, false) }
+
+// InitWithLayout creates v2 by default. Opting in to shifted boundaries
+// always creates a fresh v3 store. Opening an existing store never migrates it.
+func InitWithLayout(path string, alignShifts bool) error {
 	dir, err := guard.Path(path, true)
 	if err != nil {
 		return err
@@ -100,6 +106,13 @@ func Init(path string) error {
 	defer tx.Rollback()
 	if _, err = tx.Exec(schema); err != nil {
 		return err
+	}
+	if alignShifts {
+		if _, err = tx.Exec(`ALTER TABLE nodes ADD COLUMN first_block INTEGER NOT NULL DEFAULT 0
+     CHECK(first_block>=0 AND first_block<131072 AND (first_block=0 OR mode&61440=32768));
+     PRAGMA user_version=3;`); err != nil {
+			return err
+		}
 	}
 	now := time.Now().UnixNano()
 	if _, err = tx.Exec("INSERT INTO nodes(ino,mode,links,atime,mtime,ctime,last_use) VALUES (1,?,1,?,?,?,?)", syscall.S_IFDIR|0700, now, now, now, now); err != nil {
@@ -187,14 +200,21 @@ func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
 			return nil, err
 		}
 	}
-	if app != applicationID || ver != schemaVersion || journal != "wal" {
-		return nil, fmt.Errorf("not a supported ColdFS v2 store (app=%x version=%d journal=%q)", app, ver, journal)
+	if app != applicationID || (ver != schemaVersion && ver != shiftedVersion) || journal != "wal" {
+		return nil, fmt.Errorf("not a supported ColdFS store (app=%x version=%d journal=%q)", app, ver, journal)
+	}
+	var hasLayout bool
+	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='first_block')").Scan(&hasLayout); err != nil {
+		return nil, err
+	}
+	if hasLayout != (ver == shiftedVersion) {
+		return nil, fmt.Errorf("%w: layout and format disagree", ErrCorrupt)
 	}
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(min(4, runtime.GOMAXPROCS(0))), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(BlockSize), zstd.WithDecodeAllCapLimit(true))
 	if err != nil {
 		return nil, err
 	}
-	s = &Store{Dir: dir, db: db, lock: lock, decoder: dec, cache: newCache(cacheBytes), refs: make(map[uint64]reference), gcNeeded: make(chan struct{}, 1), pending: make(map[uint64]use), readonly: ro}
+	s = &Store{format: ver, Dir: dir, db: db, lock: lock, decoder: dec, cache: newCache(cacheBytes), refs: make(map[uint64]reference), gcNeeded: make(chan struct{}, 1), pending: make(map[uint64]use), readonly: ro}
 	return s, nil
 }
 

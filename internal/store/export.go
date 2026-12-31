@@ -53,7 +53,7 @@ func (s *Store) stage(dst string, write func(string) error) error {
 
 func (s *Store) Export(ctx context.Context, dst string) error {
 	return s.stage(dst, func(tmp string) error {
-		if err := s.view(func(tx *sql.Tx) error { return checkStructure(ctx, tx) }); err != nil {
+		if err := s.view(func(tx *sql.Tx) error { return s.checkStructure(ctx, tx) }); err != nil {
 			return err
 		}
 		root, err := os.OpenRoot(tmp)

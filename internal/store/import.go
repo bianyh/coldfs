@@ -41,6 +41,7 @@ func (s *Store) encode(p *packer, hash, raw []byte) ([]byte, int, int, error) {
 }
 
 type importer struct {
+	hints        *sampler
 	tx           *sql.Tx
 	names, bytes int
 	started      time.Time
@@ -160,6 +161,9 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 		return err
 	}
 	im := importer{s: s, opt: opt, enc: make(map[int]*packer), buf: make([]byte, 2<<20), now: time.Now().UnixNano(), util: disk.usedPercent}
+	if s.format == shiftedVersion {
+		im.hints = &sampler{}
+	}
 	defer func() {
 		for _, p := range im.enc {
 			p.enc.Close()
@@ -244,6 +248,7 @@ func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, befo
 		if err != nil {
 			return err
 		}
+		im.hints.order(names)
 		for _, name := range names {
 			if err = ctx.Err(); err != nil {
 				return err
@@ -376,6 +381,19 @@ func (im *importer) entry(ctx context.Context, fd *os.File, parent uint64, name 
 	if err != nil {
 		return err
 	}
+	l, err := im.s.layout(im.tx, id)
+	if err != nil {
+		return err
+	}
+	if n.Size == 0 && im.hints != nil {
+		l, err = im.hints.choose(f, st.Size, im.buf)
+		if err != nil {
+			return err
+		}
+		if _, err = im.tx.Exec("UPDATE nodes SET first_block=? WHERE ino=?", l, id); err != nil {
+			return err
+		}
+	}
 	for pos := n.Size; pos < st.Size; {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -386,12 +404,15 @@ func (im *importer) entry(ctx context.Context, fd *os.File, parent uint64, name 
 				break
 			}
 			if e == nil {
-				pos = max(pos, data/BlockSize*BlockSize)
+				if data >= st.Size {
+					break
+				}
+				pos = max(pos, l.start(l.index(data)))
 			} else if !errors.Is(e, syscall.EINVAL) {
 				return e
 			}
 		}
-		chunk := im.buf[:min(st.Size-pos, int64(len(im.buf)))]
+		chunk := im.buf[:l.batchSize(pos, st.Size, len(im.buf))]
 		if _, err = f.ReadAt(chunk, pos); err != nil {
 			return err
 		}

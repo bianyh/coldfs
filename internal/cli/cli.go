@@ -45,6 +45,7 @@ Only status is available on a mounted store. Detach with coldfs unmount VIEW.
 `
 
 type options struct {
+	alignShifts                                               bool
 	saveMiB, freeMiB                                          int64
 	cfg                                                       string
 	days                                                      float64
@@ -55,6 +56,9 @@ type options struct {
 }
 
 func setup(f *flag.FlagSet, cmd string, o *options) {
+	if cmd == "init" || cmd == "manage" || cmd == "plan" {
+		f.BoolVar(&o.alignShifts, "align-shifts", false, "opt into v3 shifted block alignment (plan requires --estimate)")
+	}
 	switch cmd {
 	case "reclaim", "scan", "mount", "manage", "import", "restore", "plan":
 		f.StringVar(&o.cfg, "config", "", "read a JSON policy")
@@ -233,10 +237,10 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 	case "unmount":
 		return unmount(ctx, paths[0], stderr)
 	case "plan":
-		r, e := store.Plan(ctx, paths[0], p, o.estimate)
+		r, e := store.PlanWithLayout(ctx, paths[0], p, o.estimate, o.alignShifts)
 		return inventory(out, r, e, o.json, false)
 	case "init":
-		return store.Init(paths[0])
+		return store.InitWithLayout(paths[0], o.alignShifts)
 	case "status":
 		if o.watch < 0 || o.watch > 86400 || o.html && (o.json || o.watch > 0) {
 			return errors.New("invalid status options")
@@ -267,7 +271,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		if r, problem := store.Plan(ctx, src, p, false); problem != nil {
 			return inventory(stderr, r, problem, false, false)
 		}
-		if err = store.Init(dir); err != nil {
+		if err = store.InitWithLayout(dir, o.alignShifts); err != nil {
 			return err
 		}
 		paths = []string{dir, src, mp}
@@ -406,6 +410,9 @@ func inventory(out io.Writer, r store.Inventory, problem error, jsonMode, verify
 	fmt.Fprintf(out, "Logical: %s, allocated source data: %s\n", human(r.Logical), human(r.Allocated))
 	if !verify {
 		fmt.Fprintf(out, "Eligible by name, age and size: %s\n", human(r.Eligible))
+	}
+	if r.Aligned > 0 {
+		fmt.Fprintf(out, "Shift-aligned files: %d\n", r.Aligned)
 	}
 	if r.Estimated {
 		fmt.Fprintf(out, "Estimated unique payload: %s (excludes SQLite overhead and journal, dedup window resets: %d)\n", human(r.Payload), r.WindowResets)

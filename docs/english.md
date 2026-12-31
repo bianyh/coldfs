@@ -26,6 +26,7 @@ The default policy scans on mount and then every six hours after completion. It 
 ## Operate and recover
 
 - `plan SOURCE` checks compatibility. Add `--estimate` to read contents and estimate payloads before metadata, WAL and filesystem overhead.
+- Compare `plan SOURCE --estimate` with `plan SOURCE --estimate --align-shifts` when multiple revisions differ by a short header. The experimental `init NEW_STORE --align-shifts` creates a [v3 store](format.md#optional-shift-alignment) for that import. Older binaries cannot open it. Keep a compatible recovery script with your backups. The default stays at v2.
 - `scan STORE --dry-run` reports candidate blocks without changing representations. Run `scan STORE` to apply the policy.
 - `reclaim STORE --save-mib 512 --dry-run` trial-encodes and verifies the oldest eligible shared blocks. Remove `--dry-run` to apply, or use `--free-mib 20480` to target measured free space. Unmet goals return a nonzero exit and report the shortfall. See [reclaim](reclaim.md).
 - `status STORE --json` returns machine-readable metrics. `--html` prints an entirely local dashboard.

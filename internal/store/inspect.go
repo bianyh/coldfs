@@ -21,7 +21,9 @@ type AgeBand struct {
 }
 
 type Stats struct {
-	Age [4]AgeBand `json:"age_bands"`
+	Format  int        `json:"format_version"`
+	Aligned int64      `json:"shift_aligned_files"`
+	Age     [4]AgeBand `json:"age_bands"`
 
 	Files            int64  `json:"files"`
 	Directories      int64  `json:"directories"`
@@ -64,6 +66,12 @@ func (s *Store) Stats() (st Stats, err error) {
 	}
 	now := time.Now()
 	err = s.view(func(tx *sql.Tx) error {
+		st.Format = s.format
+		if s.format == shiftedVersion {
+			if err := tx.QueryRow("SELECT count(*) FROM nodes WHERE first_block>0 AND links>0").Scan(&st.Aligned); err != nil {
+				return err
+			}
+		}
 		// Age bands stay fixed so reports from different policies are comparable.
 		rows, e := tx.Query(`SELECT CASE WHEN links=0 THEN -1 WHEN mode&61440=16384 THEN -2 WHEN mode&61440=40960 THEN -3
    WHEN max(last_use,mtime)>? THEN 0 WHEN max(last_use,mtime)>? THEN 1 WHEN max(last_use,mtime)>? THEN 2 ELSE 3 END,
@@ -147,7 +155,7 @@ type CheckResult struct {
 	Orphans int64 `json:"unlinked_inodes"`
 }
 
-func checkStructure(ctx context.Context, tx *sql.Tx) error {
+func (s *Store) checkStructure(ctx context.Context, tx *sql.Tx) error {
 	var integrity string
 	if err := tx.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&integrity); err != nil {
 		return err
@@ -166,6 +174,14 @@ func checkStructure(ctx context.Context, tx *sql.Tx) error {
 	if recorded != actual {
 		return fmt.Errorf("%w: aggregate counters disagree", ErrCorrupt)
 	}
+	bounds := `SELECT b.ino FROM blocks b JOIN nodes n ON b.ino=n.ino JOIN objects o ON o.id=b.object
+   WHERE (mode&61440)<>32768 OR idx>size/131072 OR idx*131072+raw_size>size LIMIT 1`
+	if s.format == shiftedVersion {
+		bounds = `SELECT b.ino FROM blocks b JOIN nodes n ON b.ino=n.ino JOIN objects o ON o.id=b.object
+        WHERE (mode&61440)<>32768 OR idx>size/131072+1 OR first_block NOT BETWEEN 0 AND 131071
+        OR (idx=0 AND first_block>0 AND raw_size>first_block)
+        OR CASE WHEN idx=0 OR first_block=0 THEN idx*131072 ELSE (idx-1)*131072+first_block END +raw_size>size LIMIT 1`
+	}
 	for _, test := range []struct{ desc, query string }{
 		{"foreign key", "SELECT 1 FROM pragma_foreign_key_check LIMIT 1"},
 		{"root", "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE ino=1 AND mode&61440=16384 AND links=1)"},
@@ -181,8 +197,7 @@ func checkStructure(ctx context.Context, tx *sql.Tx) error {
    ) SELECT ino FROM nodes WHERE links>0 AND ino NOT IN reachable LIMIT 1`},
 		{"symlink", "SELECT ino FROM nodes WHERE target IS NOT NULL AND (length(target)<>size OR size=0 OR size>=4096 OR instr(target,x'00')) LIMIT 1"},
 		{"object references", "SELECT o.id FROM objects o WHERE refs<=0 OR refs<>(SELECT count(*) FROM blocks b WHERE b.object=o.id) LIMIT 1"},
-		{"block bounds", `SELECT b.ino FROM blocks b JOIN nodes n ON b.ino=n.ino JOIN objects o ON o.id=b.object
-   WHERE (mode&61440)<>32768 OR idx>size/131072 OR idx*131072+raw_size>size LIMIT 1`},
+		{"block bounds", bounds},
 		{"allocation", `SELECT n.ino FROM nodes n WHERE allocated<>coalesce((SELECT sum(length(payload))
    FROM blocks b JOIN objects o ON b.object=o.id WHERE b.ino=n.ino),0) LIMIT 1`},
 		{"extended attribute", "SELECT ino FROM xattrs WHERE substr(name,1,5)<>'user.' OR instr(name,char(0)) OR length(value)>65536 LIMIT 1"},
@@ -203,7 +218,7 @@ func checkStructure(ctx context.Context, tx *sql.Tx) error {
 // scan from pinning the WAL while the filesystem accepts writes.
 func (s *Store) Check(ctx context.Context) (r CheckResult, err error) {
 	err = s.view(func(tx *sql.Tx) error {
-		if e := checkStructure(ctx, tx); e != nil {
+		if e := s.checkStructure(ctx, tx); e != nil {
 			return e
 		}
 		if e := tx.QueryRow("SELECT count(*) FROM nodes WHERE links=0").Scan(&r.Orphans); e != nil {
@@ -244,6 +259,10 @@ func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) er
 			return syscall.EINVAL
 		}
 	}
+	l, err := s.layout(s.db, n.ID)
+	if err != nil {
+		return err
+	}
 	var pos int64
 	gap := func(size int64) error {
 		if size < 0 {
@@ -281,10 +300,10 @@ func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) er
 		if err = rows.Scan(&idx, &o.id, &o.digest, &o.size, &o.codec, &o.data); err != nil {
 			return err
 		}
-		if idx > n.Size/BlockSize || idx*BlockSize+int64(o.size) > n.Size {
+		if idx < 0 || idx > l.index(n.Size) || o.size > l.capacity(idx) || l.start(idx)+int64(o.size) > n.Size {
 			return ErrCorrupt
 		}
-		if err = gap(idx*BlockSize - pos); err != nil {
+		if err = gap(l.start(idx) - pos); err != nil {
 			return err
 		}
 		data, e := s.decode(o)
@@ -294,7 +313,7 @@ func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) er
 		if _, e = w.Write(data); e != nil {
 			return e
 		}
-		pos = idx*BlockSize + int64(len(data))
+		pos = l.start(idx) + int64(len(data))
 	}
 	if err = rows.Err(); err != nil {
 		return err

@@ -99,15 +99,29 @@ def test(binary, work):
     (src / "owner").write_bytes(token)
     data = bytes(range(256)) * 8193
     (src / "data.bin").write_bytes(data)
+    seed = secrets.token_bytes(1024 * 1024)
+    (src / "asset-0").write_bytes(seed)
+    (src / "asset-1").write_bytes(b"prefix" + seed)
     build_pair(work, src)
     cli(binary, "doctor")
-    cli(binary, "init", db)
+    cli(binary, "init", db, "--align-shifts")
     cli(binary, "import", db, src, "--compress", "--days=0", "--min-kib=0")
     cli(binary, "verify", db, src)
     check_codecs(db)
+    require(json.loads(cli(binary, "status", db, "--json"))["shift_aligned_files"] == 1,
+            "expected a shifted asset")
     drive = unused_letter()
     print(f"Mounting {drive}, testing compressed executable and DLL", flush=True)
     with mounted(binary, db, drive, token, "--no-scan") as (view, _):
+        asset = view / "asset-1"
+        require(asset.read_bytes() == b"prefix" + seed, "shifted read")
+        with asset.open("r+b") as fp:
+            fp.seek(4)
+            fp.write(b"edge")
+            fp.flush()
+            os.fsync(fp.fileno())
+        require(asset.read_bytes() == b"prefedge" + seed[2:], "shifted update")
+        require((view / "asset-0").read_bytes() == seed, "copy-on-write isolation")
         require((view / "DATA.BIN").read_bytes() == data, "case-insensitive data")
         require("data.bin" in os.listdir(view), "directory listing")
         start = time.perf_counter()

@@ -2,15 +2,15 @@
 
 ## Layout
 
-A store is a private Linux directory. Its durable format identifier is SQLite application_id `0x43465332` and user_version `2`. The [schema](../internal/store/schema.sql) defines every relation. Consumers must match both identifiers. Use the CLI for normal operation.
+A store is a private local directory. Its durable format identifier is SQLite application_id `0x43465332` and user_version `2` (default) or `3` (explicit opt-in). The [schema](../internal/store/schema.sql) defines the base relations. The [initializer](../internal/store/db.go) adds the v3 column inside the creation transaction. Consumers must match both identifiers and the layout. Use the CLI for normal operation.
 
 | Object | Role |
 |---|---|
 | `coldfs.db` | SQLite main database with auto-vacuum enabled |
 | `coldfs.db-wal`, `coldfs.db-shm` | SQLite journal and shared memory when present |
-| `runtime.sock` | Ephemeral local metrics socket made by the mount process |
+| `runtime.sock` | Linux local metrics socket. macOS uses a private temporary directory and Windows uses a named pipe |
 
-A live WAL may contain committed work missing from the main database. Do not copy the main file alone or delete any journal. Use the offline `backup` command to obtain a standalone snapshot. A writable instance holds an exclusive advisory flock on the store directory. A read-only status connection can still read a WAL snapshot.
+A live WAL may contain committed work missing from the main database. Do not copy the main file alone or delete any journal. Use the offline `backup` command to obtain a standalone snapshot. A writable instance holds an exclusive platform-specific lock. A read-only status connection can still read a WAL snapshot.
 
 ## Namespace
 
@@ -28,6 +28,14 @@ Only full equal prefixes share an object. A digest hit is decoded, verified and 
 A write that covers part of a block verifies and merges the old bytes. Writes spanning multiple blocks commit all affected mappings, references, file length and timestamps in a single transaction **per kernel request**. A large application write may be split by Linux. Expanding a sparse file does not allocate zeros. Shrinking it removes blocks past EOF and trims any surviving tail.
 
 The read cache holds verified bytes from both raw and compressed representations. Its key is the immutable, non-recycled object ID in a committed WAL snapshot. A hit only needs the mapping index and inode metadata. Writes never change an existing object's logical bytes. Integrity checks, migration comparisons, offline export and partial writes bypass the read cache. As with the kernel page cache, a warm read alone cannot prove that the backing storage is healthy.
+
+### Optional shift alignment
+
+Use `plan SOURCE --estimate --align-shifts` to simulate the policy and `init NEW_STORE --align-shifts` to select it. The v3 column `nodes.first_block` is zero for ordinary files, directories and links. For an aligned regular file a value `f` from 1 to 131071 gives the capacity of block zero. Block `i ≥ 1` then starts at `f + (i − 1) × 131072`. File size is independent of that capacity. Truncate, extend, rewrite, link and rename preserve the layout, even for files temporarily shorter than `f`. New files created through a mount use the ordinary layout. There is no online rechunking.
+
+The [import sampler](../internal/store/layout.go) inspects at most the first MiB of a file of at least three blocks. A short signature suggests an offset relative to earlier files. Two distinct verified full-block hashes must agree on a shift. The importer still checks all proposed shared objects byte for byte. It limits comparisons to 48 probes per file and clears the sample index before exceeding 32768 entries. Sorting is local to each batch of directory entries. Different enumeration orders, resume points, very repetitive prefixes, or edits far into a file may lower savings. These hints affect space use only.
+
+v2 stores never migrate on open. v2-only programs must reject v3. Back up the corresponding [recovery script](../tools/recover.py) with the data. Changing formats requires export, import into a new store and verification against the exported tree.
 
 ## Policy conversions
 

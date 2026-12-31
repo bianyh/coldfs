@@ -91,6 +91,7 @@ func status(ctx context.Context, path string, w io.Writer, o options) error {
 				fmt.Fprint(w, "\x1b[2J\x1b[H")
 			}
 			_, err = fmt.Fprintf(w, `ColdFS   %s
+Format              v%d, %d shift-aligned files
 Files               %d    directories %d    symlinks %d
 Logical size        %s
 Physical allocation %s   (database, WAL and shared memory)
@@ -100,7 +101,7 @@ Deduplication       %s saved
 Compression         %s saved
 Blocks              %d unique, %d compressed, %d references
 Unlinked inodes     %d
-`, r.Mode(), r.Files, r.Directories, r.Symlinks, human(r.Logical), human(r.Allocated), percent(r.Allocated, r.Logical), human(r.Stored), human(r.DedupSaved), human(r.CompressionSaved), r.Objects, r.Compressed, r.Blocks, r.Orphans)
+`, r.Mode(), r.Format, r.Aligned, r.Files, r.Directories, r.Symlinks, human(r.Logical), human(r.Allocated), percent(r.Allocated, r.Logical), human(r.Stored), human(r.DedupSaved), human(r.CompressionSaved), r.Objects, r.Compressed, r.Blocks, r.Orphans)
 			fmt.Fprintln(w, "Age since use       Logical data     Files")
 			for _, band := range r.Age {
 				fmt.Fprintf(w, "  %-17s %-16s %d\n", band.Label, human(band.Bytes), band.Files)

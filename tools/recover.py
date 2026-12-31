@@ -89,7 +89,7 @@ def extract_v1(src, dest):
             apply(base / name, st.st_mode, st.st_atime_ns, st.st_mtime_ns)
 
 
-def extract_v2(src, dest):
+def extract_database(src, dest):
     unit = 128 << 10
     database = src / "coldfs.db"
     for suffix in ("", "-shm", "-wal", "-journal"):
@@ -106,7 +106,10 @@ def extract_v2(src, dest):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         require(db.execute("PRAGMA application_id").fetchone() == (0x43465332,), "wrong database")
-        require(db.execute("PRAGMA user_version").fetchone() == (2,), "unknown format")
+        version, = db.execute("PRAGMA user_version").fetchone()
+        require(version in (2, 3), "unknown format")
+        has_origin = any(row[1] == "first_block" for row in db.execute("PRAGMA table_info(nodes)"))
+        require(has_origin == (version == 3), "layout and format disagree")
         require(not db.execute("SELECT 1 FROM state WHERE name='import'").fetchone(),
                 "incomplete import; resume it before extracting")
         require(db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",), "invalid database")
@@ -148,16 +151,23 @@ def extract_v2(src, dest):
                         "invalid symlink target")
                 os.symlink(target, path)
             elif stat.S_ISREG(mode):
+                first = 0
+                if version == 3:
+                    first, = db.execute("SELECT first_block FROM nodes WHERE ino=?", (ino,)).fetchone()
+                    require(0 <= first < unit, "bad first block")
                 query = """SELECT b.idx,o.digest,o.raw_size,o.codec,o.payload
                     FROM blocks b JOIN objects o ON b.object=o.id
                     WHERE b.ino=? ORDER BY b.idx"""
                 with path.open("xb") as out:
                     for idx, digest, n, codec, payload in db.execute(query, (ino,)):
-                        require(idx >= 0 and 0 < n <= unit and idx * unit + n <= size, "block bounds")
+                        offset = first + (idx - 1) * unit if first and idx else idx * unit
+                        width = first if first and not idx else unit
+                        require(idx >= 0 and 0 < n <= width and offset + n <= size, "block bounds")
+                        require(0 <= codec <= 19 and 0 < len(payload) <= unit, "bad object header")
                         raw = unpack(payload, n) if codec else payload
                         require(len(raw) == n and hashlib.sha256(raw).digest() == digest,
                                 f"corrupt inode {ino}, block {idx}")
-                        out.seek(idx * unit)
+                        out.seek(offset)
                         out.write(raw)
                     out.truncate(size)
                     out.flush()
@@ -192,7 +202,7 @@ def recover(store, output):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         temp = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".coldfs-recovery-"))
         try:
-            (extract_v1 if legacy else extract_v2)(src, temp)
+            (extract_v1 if legacy else extract_database)(src, temp)
             # renameat2(RENAME_NOREPLACE) is atomic even if a destination
             # appeared since the initial check.
             libc = ct.CDLL(None, use_errno=True)

@@ -16,6 +16,7 @@ import (
 )
 
 type Inventory struct {
+	Aligned      int64    `json:"shift_aligned_files"`
 	Files        int64    `json:"files"`
 	Directories  int64    `json:"directories"`
 	Symlinks     int64    `json:"symlinks"`
@@ -55,6 +56,13 @@ func checkSource(root string) error {
 }
 
 func Plan(ctx context.Context, src string, p Policy, estimate bool) (Inventory, error) {
+	return PlanWithLayout(ctx, src, p, estimate, false)
+}
+
+func PlanWithLayout(ctx context.Context, src string, p Policy, estimate, alignShifts bool) (Inventory, error) {
+	if alignShifts && !estimate {
+		return Inventory{}, errors.New("--align-shifts requires --estimate for plan")
+	}
 	if err := p.Validate(); err != nil {
 		return Inventory{}, err
 	}
@@ -65,6 +73,9 @@ func Plan(ctx context.Context, src string, p Policy, estimate bool) (Inventory, 
 			p.enc.Close()
 		}
 	}()
+	if alignShifts {
+		in.policy.hints = &sampler{}
+	}
 	in.Estimated = estimate
 	return in.run(src)
 }
@@ -174,6 +185,7 @@ func (in *inventory) inspect(name string, f *os.File, st sourceInfo, n Node) err
 			if e != nil {
 				return e
 			}
+			in.policy.hints.order(names)
 			for _, child := range names {
 				if err = in.ctx.Err(); err != nil {
 					return err
@@ -309,6 +321,13 @@ func (in *inventory) entry(fd *os.File, parent uint64, base, rel string) error {
 }
 
 func (in *inventory) contents(f *os.File, st sourceInfo, id uint64, pack *packer) error {
+	l, err := in.policy.hints.choose(f, st.Size, in.buf)
+	if err != nil {
+		return err
+	}
+	if l != 0 {
+		in.Aligned++
+	}
 	for pos := int64(0); pos < st.Size; {
 		if err := in.ctx.Err(); err != nil {
 			return err
@@ -333,9 +352,9 @@ func (in *inventory) contents(f *os.File, st sourceInfo, id uint64, pack *packer
 			if off >= st.Size {
 				break
 			}
-			pos = max(pos, off/BlockSize*BlockSize)
+			pos = max(pos, l.start(l.index(off)))
 		}
-		buf := in.buf[:min(int64(len(in.buf)), st.Size-pos)]
+		buf := in.buf[:l.batchSize(pos, st.Size, len(in.buf))]
 		if _, err := f.ReadAt(buf, pos); err != nil {
 			return err
 		}
@@ -349,18 +368,20 @@ func (in *inventory) contents(f *os.File, st sourceInfo, id uint64, pack *packer
 				return fmt.Errorf("data differs in range [%d,%d)", pos, pos+int64(len(buf)))
 			}
 		} else {
-			in.estimate(buf, pack)
+			in.estimate(buf, pack, l, pos)
 		}
 		pos += int64(len(buf))
 	}
 	return nil
 }
 
-func (in *inventory) estimate(buf []byte, pack *packer) {
+func (in *inventory) estimate(buf []byte, pack *packer, l layout, pos int64) {
 	// Bound transient RAM on multi-terabyte inventories. Missing a match
 	// across windows overestimates payload size, never deletes anything.
-	for start := 0; start < len(buf); start += BlockSize {
-		raw := bytes.TrimRight(buf[start:min(start+BlockSize, len(buf))], "\x00")
+	for start := 0; start < len(buf); {
+		end := min(len(buf), start+l.capacity(l.index(pos+int64(start))))
+		raw := bytes.TrimRight(buf[start:end], "\x00")
+		start = end
 		if len(raw) == 0 {
 			continue
 		}

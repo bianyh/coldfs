@@ -139,10 +139,14 @@ func (s *Store) read(ino uint64, p []byte, offset int64, cache *blockCache) (int
 	}
 	n := 0
 	err := s.view(func(tx *sql.Tx) error {
+		l, err := s.layout(tx, ino)
+		if err != nil {
+			return err
+		}
 		end := offset + min(int64(len(p)), MaxSize-offset)
 		rows, err := tx.Query(`SELECT n.size,n.mode,b.idx,b.object FROM nodes n
  LEFT JOIN blocks b ON b.ino=n.ino AND b.idx BETWEEN ? AND ?
- WHERE n.ino=?`, offset/BlockSize, (end-1)/BlockSize, ino)
+ WHERE n.ino=?`, l.index(offset), l.index(max(int64(0), end-1)), ino)
 		if err != nil {
 			return err
 		}
@@ -173,15 +177,15 @@ func (s *Store) read(ino uint64, p []byte, offset int64, cache *blockCache) (int
 			if !idx.Valid {
 				continue
 			}
-			if !id.Valid || idx.Int64 > size/BlockSize {
+			if !id.Valid || idx.Int64 < 0 || idx.Int64 > l.index(size-1) {
 				return ErrCorrupt
 			}
 			raw, err := s.readObject(tx, id.Int64, cache)
 			if err != nil {
 				return err
 			}
-			base := idx.Int64 * BlockSize
-			if base+int64(len(raw)) > size {
+			base := l.start(idx.Int64)
+			if len(raw) > l.capacity(idx.Int64) || base+int64(len(raw)) > size {
 				return ErrCorrupt
 			}
 			first := max(base, offset)
@@ -274,15 +278,23 @@ func (s *Store) writeTx(tx *sql.Tx, ino uint64, p []byte, offset int64, pack *pa
 	if mode&modeMask != syscall.S_IFREG {
 		return syscall.EISDIR
 	}
+	l, err := s.layout(tx, ino)
+	if err != nil {
+		return err
+	}
 	for len(p) > 0 {
-		idx := offset / BlockSize
-		off := int(offset % BlockSize)
-		n := min(len(p), BlockSize-off)
+		idx := l.index(offset)
+		off := int(offset - l.start(idx))
+		width := l.capacity(idx)
+		n := min(len(p), width-off)
 		raw := p[:n]
-		if off != 0 || (n < BlockSize && offset+int64(n) < size) {
+		if off != 0 || (n < width && offset+int64(n) < size) {
 			old, err := s.readBlock(tx, ino, idx)
 			if err != nil {
 				return err
+			}
+			if len(old) > width {
+				return ErrCorrupt
 			}
 			raw = make([]byte, max(len(old), off+n))
 			copy(raw, old)
@@ -295,7 +307,7 @@ func (s *Store) writeTx(tx *sql.Tx, ino uint64, p []byte, offset int64, pack *pa
 		offset += int64(n)
 	}
 	now := time.Now().UnixNano()
-	_, err := tx.Exec("UPDATE nodes SET size=max(size,?),mtime=?,ctime=?,last_use=?,generation=generation+1 WHERE ino=?", offset, now, now, now, ino)
+	_, err = tx.Exec("UPDATE nodes SET size=max(size,?),mtime=?,ctime=?,last_use=?,generation=generation+1 WHERE ino=?", offset, now, now, now, ino)
 	return err
 }
 
@@ -303,16 +315,26 @@ func (s *Store) truncate(tx *sql.Tx, ino uint64, size int64) error {
 	if size < 0 || size > MaxSize {
 		return syscall.EFBIG
 	}
-	if _, err := tx.Exec("DELETE FROM blocks WHERE ino=? AND idx>=?", ino, (size+BlockSize-1)/BlockSize); err != nil {
+	l, err := s.layout(tx, ino)
+	if err != nil {
 		return err
 	}
-	if rem := size % BlockSize; rem != 0 {
-		old, err := s.readBlock(tx, ino, size/BlockSize)
+	idx := l.index(size)
+	rem := size - l.start(idx)
+	drop := idx
+	if rem != 0 {
+		drop++
+	}
+	if _, err := tx.Exec("DELETE FROM blocks WHERE ino=? AND idx>=?", ino, drop); err != nil {
+		return err
+	}
+	if rem != 0 {
+		old, err := s.readBlock(tx, ino, idx)
 		if err != nil {
 			return err
 		}
 		if int64(len(old)) > rem {
-			if err = s.replaceBlock(tx, ino, size/BlockSize, old[:rem], nil); err != nil {
+			if err = s.replaceBlock(tx, ino, idx, old[:rem], nil); err != nil {
 				return err
 			}
 		}
@@ -333,26 +355,33 @@ func (s *Store) Seek(ino uint64, offset int64, whence uint32) (int64, error) {
 		if offset >= size {
 			return syscall.ENXIO
 		}
+		l, err := s.layout(tx, ino)
+		if err != nil {
+			return err
+		}
 		var idx int64
 		switch whence {
 		case SeekData:
-			err := tx.QueryRow("SELECT idx FROM blocks WHERE ino=? AND idx>=? ORDER BY idx LIMIT 1", ino, offset/BlockSize).Scan(&idx)
+			err := tx.QueryRow("SELECT idx FROM blocks WHERE ino=? AND idx>=? ORDER BY idx LIMIT 1", ino, l.index(offset)).Scan(&idx)
 			if errors.Is(err, sql.ErrNoRows) {
 				return syscall.ENXIO
 			}
 			if err != nil {
 				return err
 			}
-			result = max(offset, idx*BlockSize)
+			if idx < 0 || idx > l.index(size-1) {
+				return ErrCorrupt
+			}
+			result = max(offset, l.start(idx))
 		case SeekHole:
 			// The entire allocated block is classified as data, even if its
 			// trailing bytes are zero. EOF is always an implicit hole.
-			rows, err := tx.Query("SELECT idx FROM blocks WHERE ino=? AND idx>=? ORDER BY idx", ino, offset/BlockSize)
+			rows, err := tx.Query("SELECT idx FROM blocks WHERE ino=? AND idx>=? ORDER BY idx", ino, l.index(offset))
 			if err != nil {
 				return err
 			}
 			defer rows.Close()
-			next := offset / BlockSize
+			next := l.index(offset)
 			for rows.Next() {
 				if err = rows.Scan(&idx); err != nil {
 					return err
@@ -365,7 +394,7 @@ func (s *Store) Seek(ino uint64, offset int64, whence uint32) (int64, error) {
 			if err = rows.Err(); err != nil {
 				return err
 			}
-			result = min(size, max(offset, next*BlockSize))
+			result = min(size, max(offset, l.start(next)))
 		default:
 			return syscall.EINVAL
 		}

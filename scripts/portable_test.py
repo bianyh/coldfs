@@ -76,6 +76,24 @@ def exercise(binary, root):
     (src / "random").write_bytes(bytes([255 ^ raw[0]]) + raw[1:])
     os.utime(src / "random", ns=(before.st_atime_ns, before.st_mtime_ns))
     cli(binary, "verify", db, src, reject=True)
+    # A v3 import must preserve byte positions on either side of its
+    # initial short block on every host. This also covers non-ASCII paths.
+    aligned = root / "aligned"
+    versions = root / "versions"
+    versions.mkdir()
+    (versions / "a").write_bytes(raw)
+    (versions / "b").write_bytes(b"header" + raw)
+    trial = json.loads(cli(binary, "plan", versions, "--estimate", "--align-shifts", "--json"))
+    assert trial["shift_aligned_files"] == 1, trial
+    cli(binary, "init", "--align-shifts", aligned)
+    cli(binary, "import", aligned, versions)
+    cli(binary, "check", aligned)
+    cli(binary, "verify", aligned, versions)
+    shifted = json.loads(cli(binary, "status", aligned, "--json"))
+    assert shifted["shift_aligned_files"] == 1 and shifted["format_version"] == 3, shifted
+    assert cli(binary, "cat", aligned, "b") == b"header" + raw
+    cli(binary, "export", aligned, root / "versions-export")
+    assert files(versions) == files(root / "versions-export")
     if os.name == "nt":
         # Explorer uses Zone.Identifier to carry origin metadata. Never
         # silently discard it when creating a portable single-stream store.
@@ -86,7 +104,7 @@ def exercise(binary, root):
         cli(binary, "mount", db, "Z:", "--noexec", reject=True)
         cli(binary, "unmount", "C:", reject=True)
     print(json.dumps({"platform": platform.system(), "machine": platform.machine(),
-                      "files_checked": len(expected), "compressed_blocks": stats["compressed_blocks"],
+                      "files_checked": len(expected), "shifted_checked": shifted["shift_aligned_files"], "compressed_blocks": stats["compressed_blocks"],
                       "payload": stats["payload_bytes"], "allocated": stats["allocated_bytes"],
                       "deduplicated": stats["dedup_saved_bytes"]}, sort_keys=True))
 

@@ -26,7 +26,7 @@ BLOCK = 128 << 10
 SEED = 20261231
 STANDARD = ("archive", "bytes", "database", "encoding", "fmt", "html", "io",
             "net", "os", "strings", "testing", "text", "time")
-ENGINES = ["coldfs", "squashfs", "dwarfs", "dwarfs-128k", "tar-zstd"]
+ENGINES = ["coldfs", "coldfs-shift", "squashfs", "dwarfs", "dwarfs-128k", "tar-zstd"]
 
 
 def run(*command):
@@ -41,13 +41,17 @@ def run(*command):
 def corpus(name, root, mib, go_src):
     root.mkdir()
     rng = random.Random(SEED)
-    if name in ("snapshots", "shifted"):
+    if name in ("snapshots", "shifted", "shuffled"):
         # Equal-size full files are all distinct. Each later revision shares
         # three quarters of a base with foreground edits at block boundaries.
         shared = [rng.randbytes(BLOCK) for _ in range(mib)]
+        names = list(range(8))
+        if name == "shuffled":
+            # Exactly the same bytes as "shifted", with the names permuted.
+            random.Random(SEED).shuffle(names)
         for revision in range(8):
-            prefix = bytes([revision + 1]) * revision if name == "shifted" else b""
-            with (root / f"revision-{revision}").open("wb") as f:
+            prefix = bytes([revision + 1]) * revision if name != "snapshots" else b""
+            with (root / f"revision-{names[revision]}").open("wb") as f:
                 f.write(prefix)
                 for i, data in enumerate(shared):
                     f.write(rng.randbytes(BLOCK) if i % 4 == revision % 4 else data)
@@ -126,7 +130,7 @@ def btrfs_usage(path):
 
 
 def version(engine, binary):
-    if engine == "coldfs":
+    if engine.startswith("coldfs"):
         return run(binary, "version").strip()
     if engine.startswith("dwarfs"):
         return next(x for x in run("mkdwarfs", "-H").splitlines() if x.startswith("mkdwarfs ("))
@@ -142,8 +146,8 @@ def measure(box, engine, binary, src):
     image, out = box / "image", box / "extracted"
     before = btrfs_usage(box) if engine == "btrfs" else None
     start = time.monotonic()
-    if engine == "coldfs":
-        run(binary, "init", image)
+    if engine.startswith("coldfs"):
+        run(binary, "init", image, *(["--align-shifts"] if engine == "coldfs-shift" else []))
         run(binary, "import", image, src, "--days=0", "--min-kib=0", "--level=6", "--compress")
     elif engine == "squashfs":
         run("mksquashfs", src, image, "-comp", "zstd", "-Xcompression-level", "6",
@@ -173,7 +177,7 @@ def measure(box, engine, binary, src):
     if row["allocated"] <= 0:
         raise RuntimeError(f"unexpected usage for {engine}")
     start_unpack = time.monotonic()
-    if engine == "coldfs":
+    if engine.startswith("coldfs"):
         run(binary, "export", image, out)
     elif engine == "squashfs":
         run("unsquashfs", "-d", out, "-processors", "1", "-no-progress", image)
@@ -223,8 +227,8 @@ def main():
     event("configuration", versions=versions, kernel=platform.release(), python=platform.python_version(),
           machine=platform.machine(), size_mib=opts.mib, runs=opts.runs, seed=SEED,
           script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-          coldfs_sha256=hashlib.sha256(binary.read_bytes()).hexdigest() if "coldfs" in versions else None)
-    tests = ["snapshots", "shifted", "logs", "noise"]
+          coldfs_sha256=hashlib.sha256(binary.read_bytes()).hexdigest() if any(e.startswith("coldfs") for e in versions) else None)
+    tests = ["snapshots", "shifted", "shuffled", "logs", "noise"]
     if opts.go_src:
         tests.append("go-source")
     for test in tests:

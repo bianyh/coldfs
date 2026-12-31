@@ -3,6 +3,7 @@ import ctypes as ct
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 import sqlite3
 import struct
@@ -64,6 +65,26 @@ class Recovery(unittest.TestCase):
         run("init", new)
         run("import", new, self.out, "--compress", "--days", "0")
         self.assertEqual(run("cat", new, "/compressed"), self.raw)
+
+    def test_aligned_recovery(self):
+        # The shift detector must work for either source enumeration order.
+        block = 128 << 10
+        base = random.Random(0x1234).randbytes(block * 5) * 4
+        for name, data in (("a", base), ("b", b"header!" + base)):
+            (self.src / name).write_bytes(data)
+        plan = json.loads(run("plan", self.src, "--json", "--estimate", "--align-shifts", "--days=0"))
+        self.assertEqual(plan["shift_aligned_files"], 1)
+        run("init", self.db, "--align-shifts")
+        run("import", self.db, self.src, "--days=0", "--compress")
+        st = json.loads(run("status", self.db, "--json"))
+        self.assertEqual(st["format_version"], 3)
+        self.assertEqual(st["shift_aligned_files"], 1)
+        self.assertEqual(st["payload_bytes"], plan["estimated_payload_bytes"])
+        run("verify", self.db, self.src)
+        run("check", self.db)
+        subprocess.run([sys.executable, "-I", "-S", RECOVER, self.db, self.out], check=True)
+        for name in ("a", "b"):
+            self.assertEqual((self.out / name).read_bytes(), (self.src / name).read_bytes())
 
     def test_recovery(self):
         path = self.src / "原始"

@@ -16,6 +16,18 @@ ColdFS 是一个面向 **单用户本地数据目录** 的透明压缩文件系�
 - 首次访问有额外开销，重复访问可命中缓存。参见[应用启动、4 KiB 随机读取和磁盘占用实测](docs/testing.md)。
 - 对高频小写入较重的工作负载，请先实测。每次 FUSE 写请求都提交 SQLite 事务。压缩包、视频、随机数据和部分模型权重可能几乎没有压缩收益。
 - [按目标回收空间](docs/reclaim.md)时以共享块最近一次被使用的时间排序，可先试算有效载荷收益，也可以设定磁盘可用空间目标。
+- 对多个版本只在文件头插入少量字节的情况，可试用[偏移对齐去重](docs/format.md#optional-shift-alignment)。先比较两次试算的结果，默认仍使用 v2 固定分块。
+
+## 试算版本间的重复数据
+
+```sh
+coldfs plan SOURCE --estimate
+coldfs plan SOURCE --estimate --align-shifts
+```
+
+若第二次预计节省更多，可用 `coldfs init NEW_STORE --align-shifts` 新建实验性 v3 库，再执行普通 `import` 和 `verify`。`manage` 也接受该开关。v3 只在导入时调整每个文件的首块长度，后续依然能直接定位 128 KiB 数据块。文件的排列顺序、中部插入及内容是否重复都会影响节省量，试算不含数据库和日志开销。`status --json` 中的 `format_version` 和 `shift_aligned_files` 分别表示格式版本和已调整首块的文件数。
+
+v2 库不会自动升级。旧版程序无法打开 v3 库，请连同备份保存兼容的程序和 `tools/recover.py`。要切换格式，请先导出到独立目录，再导入新库并校验。
 
 ## 平台
 
