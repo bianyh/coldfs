@@ -126,7 +126,7 @@ func connect(dir string, ro bool) (*sql.DB, error) {
 	// A single serialized writer and concurrent WAL readers. Do not enable
 	// shared-cache mode: it substitutes table locks for snapshot isolation.
 	u.RawQuery = "mode=" + mode + "&_busy_timeout=5000&_foreign_keys=on&_synchronous=FULL&_cache_size=-4096&_mutex=full"
-	db, err := sql.Open("sqlite3", u.String())
+	db, err := sql.Open(sqliteDriver, u.String())
 	if err != nil {
 		return nil, err
 	}

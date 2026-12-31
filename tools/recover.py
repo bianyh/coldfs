@@ -98,7 +98,11 @@ def extract_v2(src, dest):
             info = path.lstat()
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe database file")
     with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        if hasattr(db, "setlimit"):
+            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1 << 20)
+            db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA cell_size_check=ON")
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         require(db.execute("PRAGMA application_id").fetchone() == (0x43465332,), "wrong database")
