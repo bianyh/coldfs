@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"golang.org/x/sys/unix"
 )
 
 const day = 24 * time.Hour
@@ -137,16 +136,6 @@ type storageInfo struct {
 
 func (s *Store) space() (storageInfo, error) {
 	return spaceAt(s.Dir)
-}
-func spaceAt(path string) (storageInfo, error) {
-	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil {
-		return storageInfo{}, err
-	}
-	if st.Blocks == 0 {
-		return storageInfo{}, syscall.EIO
-	}
-	return storageInfo{int64(st.Bavail) * st.Bsize, int(100 * (st.Blocks - st.Bavail) / st.Blocks)}, nil
 }
 
 type plan struct {

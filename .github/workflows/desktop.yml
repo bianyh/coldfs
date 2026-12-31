@@ -1,0 +1,59 @@
+name: Desktop
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    env:
+      CGO_ENABLED: "1"
+      GOFLAGS: "-tags=sqlite_omit_load_extension -buildvcs=false"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: "1.26.x"
+      - name: Install signed WinFsp driver and SDK
+        if: runner.os == 'Windows'
+        env:
+          COLDFS_TEST_ENVIRONMENT: ${{ runner.environment }}
+        shell: pwsh
+        run: ./scripts/install-winfsp-ci.ps1
+      - name: Verify Go dependencies and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          go env GOOS GOARCH
+          go mod download
+          go mod verify
+          mkdir -p bin
+          go build -trimpath -ldflags "-X main.version=$GITHUB_SHA" -o bin/ ./cmd/coldfs
+          go vet ./...
+      - name: Native storage, CLI and adapter tests
+        run: go test -count=1 -timeout=5m ./...
+      - name: Native backup and recovery on APFS
+        if: runner.os == 'macOS' && !cancelled()
+        run: python3 -B scripts/portable_test.py bin/coldfs
+      - name: Native backup and recovery on NTFS
+        if: runner.os == 'Windows' && !cancelled()
+        run: python -B scripts/portable_test.py bin/coldfs.exe
+      - name: WinFsp drive, native executable, DLL and process crash
+        if: runner.os == 'Windows' && !cancelled()
+        timeout-minutes: 5
+        run: python -B scripts/windows_mount_test.py bin/coldfs.exe

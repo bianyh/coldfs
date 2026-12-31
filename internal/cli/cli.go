@@ -8,17 +8,15 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/bianyh/coldfs/internal/guard"
 	"github.com/bianyh/coldfs/internal/mount"
 	"github.com/bianyh/coldfs/internal/store"
-	"golang.org/x/sys/unix"
 )
 
-const help = `ColdFS — single-owner Linux cold storage
+const help = `ColdFS — single-owner local cold storage
 Usage: coldfs COMMAND [options] [paths]
 
   plan SOURCE                check eligibility, compatibility and size before import
@@ -26,7 +24,7 @@ Usage: coldfs COMMAND [options] [paths]
   init STORE                 create a new private store
   import STORE SOURCE        copy a quiescent directory into a fresh store
   unmount VIEW               detach a ColdFS view owned by this user
-  mount STORE VIEW           serve through an empty directory (foreground)
+  mount STORE VIEW           serve through an empty directory or unused Windows drive
   manage SOURCE STORE VIEW   init, compress-on-import, then mount
   scan STORE                 apply the age and access policy offline
   restore STORE FILE         promote the file's blocks to raw (--all for all files)
@@ -42,7 +40,7 @@ Usage: coldfs COMMAND [options] [paths]
   version                    print version
 
 Use "coldfs COMMAND --help" for options. Paths inside STORE use / separators.
-Only status is available on a mounted store. Unmount with fusermount3 -u VIEW.
+Only status is available on a mounted store. Detach with coldfs unmount VIEW.
 `
 
 type options struct {
@@ -213,13 +211,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 	case "doctor":
 		return doctor(out)
 	case "unmount":
-		mp, e := guard.MountedView(paths[0])
-		if e != nil {
-			return e
-		}
-		helper := exec.CommandContext(ctx, "fusermount3", "-u", mp)
-		helper.Stderr = stderr
-		return helper.Run()
+		return unmount(ctx, paths[0], stderr)
 	case "plan":
 		r, e := store.Plan(ctx, paths[0], p, o.estimate)
 		return inventory(out, r, e, o.json, false)
@@ -242,11 +234,11 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		if e = guard.Separate(src, dir); e != nil {
 			return e
 		}
-		mp, e := mount.View(dir, paths[2])
+		mp, e := mount.View(dir, paths[2], src)
 		if e != nil {
 			return e
 		}
-		if e = guard.Separate(src, mp); e != nil {
+		if e = o.m.Validate(); e != nil {
 			return e
 		}
 		if e = doctor(stderr); e != nil {
@@ -313,7 +305,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 			return e
 		}
 		if !n.IsDir() {
-			return unix.ENOTDIR
+			return syscall.ENOTDIR
 		}
 		var after uint64
 		for {
@@ -344,7 +336,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 				if e != nil {
 					return e
 				}
-				if n.Kind() != unix.S_IFREG {
+				if n.Kind() != syscall.S_IFREG {
 					return errors.New("restore requires a regular file or --all")
 				}
 				opt.Restore = n.ID
@@ -364,30 +356,6 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		return errors.Join(e, err)
 	}
 	return err
-}
-
-func doctor(w io.Writer) error {
-	fmt.Fprintf(w, "OS: Linux, UID: %d\n", os.Geteuid())
-	var issues []error
-	if os.Geteuid() == 0 {
-		issues = append(issues, errors.New("run as the store owner without sudo"))
-	}
-	if err := unix.Access("/dev/fuse", unix.R_OK|unix.W_OK); err != nil {
-		issues = append(issues, fmt.Errorf("/dev/fuse: %w", err))
-	}
-	if p, err := exec.LookPath("fusermount3"); err != nil {
-		issues = append(issues, err)
-	} else {
-		fmt.Fprintln(w, "FUSE helper:", filepath.Clean(p))
-	}
-	if n, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0); err == nil && n != 0 {
-		issues = append(issues, errors.New("NoNewPrivs=1 prevents the setuid mount helper from gaining mount privileges"))
-	}
-	if len(issues) > 0 {
-		return errors.Join(issues...)
-	}
-	fmt.Fprintln(w, "Prerequisites found. Run the mount integration test to verify kernel policy.")
-	return nil
 }
 
 func inventory(out io.Writer, r store.Inventory, problem error, jsonMode, verify bool) error {

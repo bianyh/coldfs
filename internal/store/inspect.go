@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/bianyh/coldfs/internal/guard"
-	"golang.org/x/sys/unix"
 )
 
 type AgeBand struct {
@@ -122,7 +121,14 @@ func (s *Store) Stats() (st Stats, err error) {
 			}
 			return st, e
 		}
-		st.Allocated += fi.Sys().(*syscall.Stat_t).Blocks * 512
+		used, e := allocatedBytes(filepath.Join(s.Dir, dbName+suffix), fi)
+		if e != nil {
+			if suffix != "" && errors.Is(e, os.ErrNotExist) {
+				continue
+			}
+			return st, e
+		}
+		st.Allocated += used
 	}
 	st.CacheHits, st.CacheMisses, st.CacheBytes = s.CacheUsage()
 	return
@@ -220,7 +226,7 @@ func (s *Store) Check(ctx context.Context) (r CheckResult, err error) {
 // Stream is an offline reader. Supply an *os.File to preserve holes on
 // export, or an arbitrary writer (including stdout) for a byte stream.
 func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) error {
-	if n.Kind() != unix.S_IFREG {
+	if n.Kind() != syscall.S_IFREG {
 		return syscall.EINVAL
 	}
 	var file *os.File

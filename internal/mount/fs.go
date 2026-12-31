@@ -1,4 +1,6 @@
-// Package mount exposes a store through the Linux FUSE protocol. Kernel
+//go:build linux || darwin
+
+// Package mount exposes a store through the FUSE protocol. Kernel
 // nodeids are stable, non-recycled SQLite inode numbers, never host paths.
 package mount
 
@@ -26,6 +28,9 @@ func New(s *store.Store, ro bool) *FS {
 func (f *FS) String() string { return "coldfs" }
 func status(err error) fuse.Status {
 	e := store.Errno(err)
+	if e == syscall.ENODATA {
+		return fuse.ENOATTR
+	}
 	if e == syscall.EIO {
 		log.Printf("I/O failure: %v", err)
 	}
@@ -200,7 +205,7 @@ func (f *FS) Read(_ <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.ReadResu
 		return nil, status(err)
 	}
 	if !f.readonly {
-		f.s.MarkUsed(in.NodeId, false, in.Flags&unix.O_NOATIME == 0)
+		f.s.MarkUsed(in.NodeId, false, in.Flags&noAtime == 0)
 	}
 	return fuse.ReadResultData(buf[:n]), fuse.OK
 }
@@ -214,7 +219,16 @@ func (f *FS) Write(_ <-chan struct{}, in *fuse.WriteIn, data []byte) (uint32, fu
 	return uint32(len(data)), fuse.OK
 }
 func (f *FS) Lseek(_ <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekOut) fuse.Status {
-	pos, err := f.s.Seek(in.NodeId, int64(in.Offset), in.Whence)
+	var whence uint32
+	switch in.Whence {
+	case unix.SEEK_DATA:
+		whence = store.SeekData
+	case unix.SEEK_HOLE:
+		whence = store.SeekHole
+	default:
+		return fuse.EINVAL
+	}
+	pos, err := f.s.Seek(in.NodeId, int64(in.Offset), whence)
 	out.Offset = uint64(pos)
 	return status(err)
 }
@@ -302,7 +316,17 @@ func (f *FS) SetXAttr(_ <-chan struct{}, in *fuse.SetXAttrIn, name string, data 
 	if f.readonly {
 		return fuse.EROFS
 	}
-	return status(f.s.SetXattr(in.NodeId, name, data, in.Flags, false))
+	var flags uint32
+	switch in.Flags {
+	case 0:
+	case unix.XATTR_CREATE:
+		flags = store.XattrCreate
+	case unix.XATTR_REPLACE:
+		flags = store.XattrReplace
+	default:
+		return fuse.EINVAL
+	}
+	return status(f.s.SetXattr(in.NodeId, name, data, flags, false))
 }
 func (f *FS) RemoveXAttr(_ <-chan struct{}, in *fuse.InHeader, name string) fuse.Status {
 	if f.readonly {

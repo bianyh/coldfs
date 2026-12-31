@@ -18,7 +18,6 @@ import (
 	"github.com/bianyh/coldfs/internal/guard"
 	"github.com/klauspost/compress/zstd"
 	"github.com/mattn/go-sqlite3"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -66,15 +65,6 @@ type use struct {
 	atime bool
 }
 
-func syncDir(p string) error {
-	dir, err := os.Open(p)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
-}
-
 // Init never reuses a directory or opens an existing DB with mode=rwc.
 func Init(path string) error {
 	dir, err := guard.Path(path, true)
@@ -84,7 +74,7 @@ func Init(path string) error {
 	if err = guard.LocalStorage(filepath.Dir(dir)); err != nil {
 		return err
 	}
-	if err = os.Mkdir(dir, 0700); err != nil {
+	if err = guard.PrivateDir(dir); err != nil {
 		return err
 	}
 	file, err := os.OpenFile(filepath.Join(dir, dbName), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
@@ -128,7 +118,7 @@ func Init(path string) error {
 }
 
 func connect(dir string, ro bool) (*sql.DB, error) {
-	u := url.URL{Scheme: "file", Path: filepath.Join(dir, dbName)}
+	u := url.URL{Scheme: "file", Path: sqlitePath(filepath.Join(dir, dbName))}
 	mode := "rw"
 	if ro {
 		mode = "ro"
@@ -161,7 +151,7 @@ func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
 	if err = guard.SecureDir(dir); err != nil {
 		return nil, err
 	}
-	lock, err := os.Open(dir)
+	lock, err := lockStore(dir, ro)
 	if err != nil {
 		return nil, err
 	}
@@ -174,25 +164,13 @@ func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
 			lock.Close()
 		}
 	}()
-	if !ro {
-		if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			if errors.Is(err, unix.EWOULDBLOCK) {
-				return nil, ErrBusy
-			}
-			return nil, err
-		}
-	}
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		var st unix.Stat_t
-		e := unix.Lstat(filepath.Join(dir, dbName+suffix), &st)
-		if suffix != "" && errors.Is(e, unix.ENOENT) {
+		e := guard.StoreFile(filepath.Join(dir, dbName+suffix))
+		if suffix != "" && errors.Is(e, os.ErrNotExist) {
 			continue
 		}
 		if e != nil {
 			return nil, e
-		}
-		if st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 {
-			return nil, fmt.Errorf("unsafe store file %s%s", dbName, suffix)
 		}
 	}
 	db, err = connect(dir, ro)

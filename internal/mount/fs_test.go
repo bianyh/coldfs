@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package mount
 
 import (
@@ -139,7 +141,7 @@ func TestDirectoriesAndAttrs(t *testing.T) {
 		t.Fatal(buf[:n])
 	}
 	ok(t, f.RemoveXAttr(nil, &h, a))
-	if _, st = f.GetXAttr(nil, &h, a, buf); st != fuse.ENODATA {
+	if _, st = f.GetXAttr(nil, &h, a, buf); st != fuse.ENOATTR {
 		t.Fatal(st)
 	}
 	req := fuse.SetAttrIn{}

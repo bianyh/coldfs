@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/bianyh/coldfs/internal/guard"
-	"golang.org/x/sys/unix"
 )
 
 type Node struct {
@@ -22,8 +21,8 @@ type Node struct {
 	Generation                   int64
 }
 
-func (n Node) Kind() uint32 { return n.Mode & unix.S_IFMT }
-func (n Node) IsDir() bool  { return n.Kind() == unix.S_IFDIR }
+func (n Node) Kind() uint32 { return n.Mode & modeMask }
+func (n Node) IsDir() bool  { return n.Kind() == syscall.S_IFDIR }
 func (n Node) Nlink() uint32 {
 	if n.IsDir() && n.Links != 0 {
 		return 2 + n.Subdirs
@@ -147,8 +146,8 @@ func addEntry(tx *sql.Tx, p uint64, name string, id uint64, now int64) error {
 func (s *Store) Create(p uint64, name string, mode uint32, target string) (Node, error) {
 	var out Node
 	var link any
-	switch mode & unix.S_IFMT {
-	case unix.S_IFLNK:
+	switch mode & modeMask {
+	case syscall.S_IFLNK:
 		if target == "" || strings.IndexByte(target, 0) >= 0 {
 			return out, syscall.EINVAL
 		}
@@ -156,8 +155,8 @@ func (s *Store) Create(p uint64, name string, mode uint32, target string) (Node,
 			return out, syscall.ENAMETOOLONG
 		}
 		link = []byte(target)
-		mode = unix.S_IFLNK | 0777
-	case unix.S_IFREG, unix.S_IFDIR:
+		mode = syscall.S_IFLNK | 0777
+	case syscall.S_IFREG, syscall.S_IFDIR:
 		if target != "" {
 			return out, syscall.EINVAL
 		}
@@ -166,7 +165,7 @@ func (s *Store) Create(p uint64, name string, mode uint32, target string) (Node,
 	}
 	err := s.update(func(tx *sql.Tx) error {
 		now := time.Now().UnixNano()
-		r, err := tx.Exec("INSERT INTO nodes(mode,size,atime,mtime,ctime,last_use,target) VALUES (?,?,?,?,?,?,?)", mode&(unix.S_IFMT|01777), len(target), now, now, now, now, link)
+		r, err := tx.Exec("INSERT INTO nodes(mode,size,atime,mtime,ctime,last_use,target) VALUES (?,?,?,?,?,?,?)", mode&(modeMask|01777), len(target), now, now, now, now, link)
 		if err != nil {
 			return err
 		}
@@ -301,7 +300,7 @@ func checkMove(tx *sql.Tx, src Node, p uint64) error {
 }
 
 func (s *Store) Rename(p uint64, from string, q uint64, to string, flags uint32) error {
-	if flags != 0 && flags != unix.RENAME_NOREPLACE && flags != unix.RENAME_EXCHANGE {
+	if flags != 0 && flags != RenameNoReplace && flags != RenameExchange {
 		return syscall.EINVAL
 	}
 	return s.removing(func(tx *sql.Tx) (Node, error) {
@@ -318,7 +317,7 @@ func (s *Store) Rename(p uint64, from string, q uint64, to string, flags uint32)
 		if !exists && !errors.Is(err, sql.ErrNoRows) {
 			return none, err
 		}
-		if exists && flags == unix.RENAME_NOREPLACE {
+		if exists && flags == RenameNoReplace {
 			return none, syscall.EEXIST
 		}
 		if src.ID == dst.ID {
@@ -327,7 +326,7 @@ func (s *Store) Rename(p uint64, from string, q uint64, to string, flags uint32)
 		if err = checkMove(tx, src, q); err != nil {
 			return none, err
 		}
-		exchange := flags == unix.RENAME_EXCHANGE
+		exchange := flags == RenameExchange
 		if exchange {
 			if !exists {
 				return none, syscall.ENOENT
@@ -379,7 +378,7 @@ func (s *Store) Setattr(id uint64, c Changes) (Node, error) {
 		}
 		now := time.Now().UnixNano()
 		if c.Size != nil {
-			if n.Kind() != unix.S_IFREG {
+			if n.Kind() != syscall.S_IFREG {
 				return syscall.EISDIR
 			}
 			if err = s.truncate(tx, id, *c.Size); err != nil {

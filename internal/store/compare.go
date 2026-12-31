@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/bianyh/coldfs/internal/guard"
-	"golang.org/x/sys/unix"
 )
 
 type Inventory struct {
@@ -96,13 +95,13 @@ func (in *inventory) run(src string) (Inventory, error) {
 		}
 		in.policy.util = disk.usedPercent
 	}
-	f, err := openSource(unix.AT_FDCWD, root, true, true)
+	f, err := openSource(nil, root, true)
 	if err != nil {
 		return in.Inventory, err
 	}
 	defer f.Close()
-	var st unix.Stat_t
-	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+	var st sourceInfo
+	if err = sourceStat(f, &st); err != nil {
 		return in.Inventory, err
 	}
 	if err = checkOwner(st); err != nil {
@@ -133,17 +132,17 @@ func (in *inventory) issue(name string, e error) {
 	}
 }
 
-func (in *inventory) inspect(name string, f *os.File, st unix.Stat_t, n Node) error {
+func (in *inventory) inspect(name string, f *os.File, st sourceInfo, n Node) error {
 	if err := in.ctx.Err(); err != nil {
 		return err
 	}
-	fd := int(f.Fd())
+	fd := f
 	attrs, err := hostXattrs(fd)
 	if err != nil {
 		return err
 	}
 	if in.match != nil {
-		if n.Mode != st.Mode&^06000 || n.Mtime != st.Mtim.Nano() {
+		if n.Mode != st.Mode&^06000 || n.Mtime != st.Mtime {
 			return errors.New("mode or mtime differs")
 		}
 		names, e := in.match.ListXattr(n.ID)
@@ -164,7 +163,7 @@ func (in *inventory) inspect(name string, f *os.File, st unix.Stat_t, n Node) er
 			}
 		}
 	}
-	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+	if st.Mode&modeMask == syscall.S_IFDIR {
 		in.Directories++
 		count := 0
 		for {
@@ -221,8 +220,8 @@ func (in *inventory) inspect(name string, f *os.File, st unix.Stat_t, n Node) er
 			}
 		}
 	}
-	var after unix.Stat_t
-	if err = unix.Fstat(fd, &after); err != nil {
+	var after sourceInfo
+	if err = sourceStat(fd, &after); err != nil {
 		return err
 	}
 	if stamp(st) != stamp(after) {
@@ -231,12 +230,12 @@ func (in *inventory) inspect(name string, f *os.File, st unix.Stat_t, n Node) er
 	return nil
 }
 
-func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
+func (in *inventory) entry(fd *os.File, parent uint64, base, rel string) error {
 	if err := guard.ValidName(base); err != nil {
 		return err
 	}
-	var st unix.Stat_t
-	if err := unix.Fstatat(fd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	var st sourceInfo
+	if err := statChild(fd, base, &st); err != nil {
 		return err
 	}
 	if err := checkOwner(st); err != nil {
@@ -244,13 +243,13 @@ func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
 	}
 	var n Node
 	var err error
-	kind := st.Mode & unix.S_IFMT
+	kind := st.Mode & modeMask
 	if in.match != nil {
 		n, err = in.match.Lookup(parent, base)
 		if err != nil {
 			return err
 		}
-		if n.Kind() != kind || n.Mtime != st.Mtim.Nano() {
+		if n.Kind() != kind || n.Mtime != st.Mtime {
 			return errors.New("file type or mtime differs")
 		}
 		if n.Links > 1 && !n.IsDir() {
@@ -261,7 +260,7 @@ func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
 			}
 		}
 	}
-	if st.Nlink > 1 && kind != unix.S_IFDIR {
+	if st.Nlink > 1 && kind != syscall.S_IFDIR {
 		key := sourceID(st)
 		if first, ok := in.links[key]; ok {
 			if first != n.ID {
@@ -273,7 +272,7 @@ func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
 		in.links[key] = n.ID
 	}
 	switch kind {
-	case unix.S_IFLNK:
+	case syscall.S_IFLNK:
 		in.Symlinks++
 		if in.match != nil {
 			target, e := in.match.Readlink(n.ID)
@@ -281,7 +280,7 @@ func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
 				return e
 			}
 			b := make([]byte, 4096)
-			size, e := unix.Readlinkat(fd, base, b)
+			size, e := readSourceLink(fd, base, b)
 			if e != nil {
 				return e
 			}
@@ -290,17 +289,17 @@ func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
 			}
 		}
 		return nil
-	case unix.S_IFDIR, unix.S_IFREG:
+	case syscall.S_IFDIR, syscall.S_IFREG:
 	default:
 		return fmt.Errorf("special file (mode %o)", st.Mode)
 	}
-	f, err := openSource(fd, base, kind == unix.S_IFDIR, false)
+	f, err := openSource(fd, base, kind == syscall.S_IFDIR)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	var opened unix.Stat_t
-	if err = unix.Fstat(int(f.Fd()), &opened); err != nil {
+	var opened sourceInfo
+	if err = sourceStat(f, &opened); err != nil {
 		return err
 	}
 	if stamp(st) != stamp(opened) {
@@ -309,22 +308,22 @@ func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
 	return in.inspect(rel, f, st, n)
 }
 
-func (in *inventory) contents(f *os.File, st unix.Stat_t, id uint64, pack *packer) error {
+func (in *inventory) contents(f *os.File, st sourceInfo, id uint64, pack *packer) error {
 	for pos := int64(0); pos < st.Size; {
 		if err := in.ctx.Err(); err != nil {
 			return err
 		}
 		if st.Blocks*512 < st.Size {
-			off, err := unix.Seek(int(f.Fd()), pos, unix.SEEK_DATA)
-			if errors.Is(err, unix.ENXIO) {
+			off, err := nextData(f, pos)
+			if errors.Is(err, syscall.ENXIO) {
 				off = st.Size
-			} else if errors.Is(err, unix.EINVAL) {
+			} else if errors.Is(err, syscall.EINVAL) {
 				off = pos
 			} else if err != nil {
 				return err
 			}
 			if in.match != nil && off > pos {
-				db, e := in.match.Seek(id, pos, unix.SEEK_DATA)
+				db, e := in.match.Seek(id, pos, SeekData)
 				if e == nil {
 					off = min(off, db)
 				} else if !errors.Is(e, syscall.ENXIO) {

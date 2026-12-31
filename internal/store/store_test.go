@@ -6,11 +6,10 @@ import (
 	"errors"
 	"math/rand/v2"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 func must(t testing.TB, err error) {
@@ -21,7 +20,11 @@ func must(t testing.TB, err error) {
 }
 func fresh(t testing.TB) *Store {
 	t.Helper()
-	d := filepath.Join(t.TempDir(), "private? #库")
+	name := "private? #库"
+	if runtime.GOOS == "windows" {
+		name = "private #库"
+	}
+	d := filepath.Join(t.TempDir(), name)
 	must(t, Init(d))
 	s, err := Open(d, 3*BlockSize)
 	must(t, err)
@@ -30,7 +33,7 @@ func fresh(t testing.TB) *Store {
 }
 func file(t testing.TB, s *Store, name string) uint64 {
 	t.Helper()
-	n, err := s.Create(Root, name, unix.S_IFREG|0640, "")
+	n, err := s.Create(Root, name, syscall.S_IFREG|0640, "")
 	must(t, err)
 	return n.ID
 }
@@ -57,7 +60,7 @@ func TestStoreLock(t *testing.T) {
 	v, err := Inspect(s.Dir)
 	must(t, err)
 	defer v.Close()
-	if _, err = v.Create(Root, "x", unix.S_IFREG, ""); !errors.Is(err, syscall.EROFS) {
+	if _, err = v.Create(Root, "x", syscall.S_IFREG, ""); !errors.Is(err, syscall.EROFS) {
 		t.Fatalf("write on inspect: %v", err)
 	}
 }
@@ -119,18 +122,18 @@ func TestSharingAndOpenUnlink(t *testing.T) {
 
 func TestDirectoryMoves(t *testing.T) {
 	s := fresh(t)
-	a, err := s.Create(Root, "a", unix.S_IFDIR|0755, "")
+	a, err := s.Create(Root, "a", syscall.S_IFDIR|0755, "")
 	must(t, err)
-	_, err = s.Create(a.ID, "inside", unix.S_IFDIR|0700, "")
+	_, err = s.Create(a.ID, "inside", syscall.S_IFDIR|0700, "")
 	must(t, err)
 	if err = s.Rename(Root, "a", a.ID, "b", 0); !errors.Is(err, syscall.EINVAL) {
 		t.Fatal(err)
 	}
 	b := file(t, s, "b")
-	if err = s.Rename(Root, "b", Root, "a", unix.RENAME_NOREPLACE); !errors.Is(err, syscall.EEXIST) {
+	if err = s.Rename(Root, "b", Root, "a", RenameNoReplace); !errors.Is(err, syscall.EEXIST) {
 		t.Fatal(err)
 	}
-	must(t, s.Rename(Root, "a", Root, "b", unix.RENAME_EXCHANGE))
+	must(t, s.Rename(Root, "a", Root, "b", RenameExchange))
 	n, err := s.Resolve("/b/inside")
 	must(t, err)
 	if !n.IsDir() {

@@ -1,14 +1,15 @@
-//go:build linux
+//go:build linux || darwin || windows
 
 package main
 
 import (
 	"context"
 	"fmt"
-	"github.com/bianyh/coldfs/internal/cli"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/bianyh/coldfs/internal/cli"
 )
 
 var version = "dev"

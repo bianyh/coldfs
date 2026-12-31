@@ -22,7 +22,9 @@ jobs:
       - name: Verify modules, format and vet
         run: make lint
       - name: Storage, CLI and recovery tests
-        run: make test
+        run: |
+          make test
+          python3 -B scripts/portable_test.py bin/coldfs
       - name: Race detector
         run: make race
       - name: Check FUSE prerequisites

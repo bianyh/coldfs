@@ -8,13 +8,11 @@ import (
 	"io"
 	"os"
 	"path"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/bianyh/coldfs/internal/guard"
 	"github.com/klauspost/compress/zstd"
-	"golang.org/x/sys/unix"
 )
 
 type ImportOptions struct {
@@ -54,7 +52,7 @@ type importer struct {
 	util         int
 }
 
-func (im *importer) packFor(st unix.Stat_t, name string) (*packer, error) {
+func (im *importer) packFor(st sourceInfo, name string) (*packer, error) {
 	if !im.opt.Compress {
 		return nil, nil
 	}
@@ -64,7 +62,7 @@ func (im *importer) packFor(st unix.Stat_t, name string) (*packer, error) {
 			return nil, nil
 		}
 	}
-	level := p.tier(Node{Size: st.Size, LastUse: st.Atim.Nano(), Mtime: st.Mtim.Nano()}, im.now, im.util)
+	level := p.tier(Node{Size: st.Size, LastUse: st.Atime, Mtime: st.Mtime}, im.now, im.util)
 	if level < 1 {
 		return nil, nil
 	}
@@ -81,16 +79,16 @@ func newEncoder(level int) (*zstd.Encoder, error) {
 	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)), zstd.WithEncoderConcurrency(1), zstd.WithLowerEncoderMem(true), zstd.WithEncoderCRC(true), zstd.WithWindowSize(BlockSize))
 }
 
-func sourceID(st unix.Stat_t) string { return fmt.Sprintf("%d:%d", st.Dev, st.Ino) }
-func checkOwner(st unix.Stat_t) error {
+func sourceID(st sourceInfo) string { return fmt.Sprintf("%d:%d", st.Dev, st.Ino) }
+func checkOwner(st sourceInfo) error {
 	if st.Uid != uint32(os.Geteuid()) || st.Mode&06000 != 0 {
 		return errors.New("refusing foreign-owned or set-ID source")
 	}
 	return nil
 }
 
-func stamp(st unix.Stat_t) string {
-	return fmt.Sprintf("%s:%d:%d:%d:%d", sourceID(st), st.Mode, st.Size, st.Mtim.Nano(), st.Ctim.Nano())
+func stamp(st sourceInfo) string {
+	return fmt.Sprintf("%s:%d:%d:%d:%d", sourceID(st), st.Mode, st.Size, st.Mtime, st.Ctime)
 }
 
 // A partial import is never mountable. The source must remain quiescent.
@@ -114,13 +112,13 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 	if err != nil {
 		return err
 	}
-	f, err := openSource(unix.AT_FDCWD, root, true, true)
+	f, err := openSource(nil, root, true)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	var st unix.Stat_t
-	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+	var st sourceInfo
+	if err = sourceStat(f, &st); err != nil {
 		return err
 	}
 	if err = checkOwner(st); err != nil {
@@ -186,7 +184,7 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 // Group small files in bounded transactions. Checkpoints also persist the
 // verified prefix length during a multi-gigabyte import. Only the offline
 // importer may delay its commits, never the mounted write path.
-func (im *importer) run(ctx context.Context, f *os.File, st unix.Stat_t) error {
+func (im *importer) run(ctx context.Context, f *os.File, st sourceInfo) error {
 	im.s.writer.Lock()
 	defer im.s.writer.Unlock()
 	defer func() {
@@ -229,23 +227,7 @@ func (im *importer) checkpoint() error {
 	return im.begin()
 }
 
-func openSource(dirfd int, name string, directory, root bool) (*os.File, error) {
-	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NOATIME | unix.O_NONBLOCK
-	if directory {
-		flags |= unix.O_DIRECTORY
-	}
-	how := unix.OpenHow{Flags: uint64(flags), Resolve: unix.RESOLVE_NO_SYMLINKS}
-	if !root {
-		how.Resolve |= unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV
-	}
-	fd, err := unix.Openat2(dirfd, name, &how)
-	if err != nil {
-		return nil, fmt.Errorf("openat2 %q: %w", name, err)
-	}
-	return os.NewFile(uintptr(fd), name), nil
-}
-
-func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, before unix.Stat_t) error {
+func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, before sourceInfo) error {
 	var recorded string
 	if err := im.tx.QueryRow("SELECT stamp FROM staging WHERE ino=?", id).Scan(&recorded); err != nil {
 		return err
@@ -266,7 +248,7 @@ func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, befo
 			if err = ctx.Err(); err != nil {
 				return err
 			}
-			if err = im.entry(ctx, int(dir.Fd()), id, name); err != nil {
+			if err = im.entry(ctx, dir, id, name); err != nil {
 				return fmt.Errorf("%q: %w", name, err)
 			}
 			count++
@@ -283,27 +265,27 @@ func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, befo
 	if stored != count {
 		return errors.New("source directory contents changed")
 	}
-	return im.finish(int(dir.Fd()), id, before)
+	return im.finish(dir, id, before)
 }
 
-func (im *importer) entry(ctx context.Context, fd int, parent uint64, name string) error {
+func (im *importer) entry(ctx context.Context, fd *os.File, parent uint64, name string) error {
 	if err := guard.ValidName(name); err != nil {
 		return err
 	}
-	var st unix.Stat_t
-	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	var st sourceInfo
+	if err := statChild(fd, name, &st); err != nil {
 		return err
 	}
 	if err := checkOwner(st); err != nil {
 		return err
 	}
-	kind := st.Mode & unix.S_IFMT
+	kind := st.Mode & modeMask
 	var target any
 	var length int
 	switch kind {
-	case unix.S_IFLNK:
+	case syscall.S_IFLNK:
 		buf := make([]byte, 4096)
-		n, err := unix.Readlinkat(fd, name, buf)
+		n, err := readSourceLink(fd, name, buf)
 		if err != nil {
 			return err
 		}
@@ -312,7 +294,7 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 		}
 		length = n
 		target = buf[:n]
-	case unix.S_IFREG, unix.S_IFDIR:
+	case syscall.S_IFREG, syscall.S_IFDIR:
 	default:
 		return fmt.Errorf("unsupported special file (mode %o)", st.Mode)
 	}
@@ -322,7 +304,7 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 		var key string
 		e := tx.QueryRow("SELECT ino,stamp,complete FROM staging WHERE source=?", sourceID(st)).Scan(&id, &key, &done)
 		if errors.Is(e, sql.ErrNoRows) {
-			r, err := tx.Exec("INSERT INTO nodes(mode,size,atime,mtime,ctime,last_use,target) VALUES (?,?,?,?,?,?,?)", st.Mode, length, st.Atim.Nano(), st.Mtim.Nano(), st.Ctim.Nano(), st.Atim.Nano(), target)
+			r, err := tx.Exec("INSERT INTO nodes(mode,size,atime,mtime,ctime,last_use,target) VALUES (?,?,?,?,?,?,?)", st.Mode, length, st.Atime, st.Mtime, st.Ctime, st.Atime, target)
 			if err != nil {
 				return err
 			}
@@ -354,12 +336,12 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 	if err != nil {
 		return err
 	}
-	if done && kind != unix.S_IFDIR {
+	if done && kind != syscall.S_IFDIR {
 		return nil
 	}
-	if kind == unix.S_IFLNK {
-		var after unix.Stat_t
-		if err = unix.Fstatat(fd, name, &after, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if kind == syscall.S_IFLNK {
+		var after sourceInfo
+		if err = statChild(fd, name, &after); err != nil {
 			return err
 		}
 		if stamp(st) != stamp(after) {
@@ -368,19 +350,19 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 		_, err = im.tx.Exec("UPDATE staging SET complete=1 WHERE ino=?", id)
 		return err
 	}
-	f, err := openSource(fd, name, kind == unix.S_IFDIR, false)
+	f, err := openSource(fd, name, kind == syscall.S_IFDIR)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	var opened unix.Stat_t
-	if err = unix.Fstat(int(f.Fd()), &opened); err != nil {
+	var opened sourceInfo
+	if err = sourceStat(f, &opened); err != nil {
 		return err
 	}
 	if stamp(st) != stamp(opened) {
 		return errors.New("source changed while opening")
 	}
-	if kind == unix.S_IFDIR {
+	if kind == syscall.S_IFDIR {
 		return im.directory(ctx, f, id, st)
 	}
 	n, err := stat(im.tx, id)
@@ -399,13 +381,13 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 			return err
 		}
 		if st.Blocks*512 < st.Size {
-			data, e := unix.Seek(int(f.Fd()), pos, unix.SEEK_DATA)
-			if errors.Is(e, unix.ENXIO) {
+			data, e := nextData(f, pos)
+			if errors.Is(e, syscall.ENXIO) {
 				break
 			}
 			if e == nil {
 				pos = max(pos, data/BlockSize*BlockSize)
-			} else if !errors.Is(e, unix.EINVAL) {
+			} else if !errors.Is(e, syscall.EINVAL) {
 				return e
 			}
 		}
@@ -422,23 +404,23 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 			return err
 		}
 	}
-	return im.finish(int(f.Fd()), id, st)
+	return im.finish(f, id, st)
 }
 
-func (im *importer) finish(fd int, id uint64, before unix.Stat_t) error {
+func (im *importer) finish(fd *os.File, id uint64, before sourceInfo) error {
 	attrs, err := hostXattrs(fd)
 	if err != nil {
 		return err
 	}
-	var after unix.Stat_t
-	if err = unix.Fstat(fd, &after); err != nil {
+	var after sourceInfo
+	if err = sourceStat(fd, &after); err != nil {
 		return err
 	}
 	if stamp(before) != stamp(after) {
 		return errors.New("source changed during import")
 	}
 	size := before.Size
-	if before.Mode&unix.S_IFMT == unix.S_IFDIR {
+	if before.Mode&modeMask == syscall.S_IFDIR {
 		size = 0
 	}
 	tx := im.tx
@@ -447,43 +429,9 @@ func (im *importer) finish(fd int, id uint64, before unix.Stat_t) error {
 			return e
 		}
 	}
-	if _, e := tx.Exec("UPDATE nodes SET mode=?,size=?,atime=?,mtime=?,ctime=?,last_use=? WHERE ino=?", before.Mode&^06000, size, before.Atim.Nano(), before.Mtim.Nano(), before.Ctim.Nano(), before.Atim.Nano(), id); e != nil {
+	if _, e := tx.Exec("UPDATE nodes SET mode=?,size=?,atime=?,mtime=?,ctime=?,last_use=? WHERE ino=?", before.Mode&^06000, size, before.Atime, before.Mtime, before.Ctime, before.Atime, id); e != nil {
 		return e
 	}
 	_, e := tx.Exec("UPDATE staging SET complete=1 WHERE ino=?", id)
 	return e
-}
-
-func hostXattrs(fd int) (map[string][]byte, error) {
-	n, err := unix.Flistxattr(fd, nil)
-	if errors.Is(err, unix.ENOTSUP) || n == 0 && err == nil {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	buf := make([]byte, n)
-	n, err = unix.Flistxattr(fd, buf)
-	if err != nil {
-		return nil, err
-	}
-	attrs := map[string][]byte{}
-	for _, name := range strings.Split(string(buf[:n]), "\x00") {
-		if name == "" {
-			continue
-		}
-		if !validAttr(name) {
-			return nil, fmt.Errorf("unsupported extended attribute %q", name)
-		}
-		size, e := unix.Fgetxattr(fd, name, nil)
-		if e != nil {
-			return nil, e
-		}
-		data := make([]byte, size)
-		if _, e = unix.Fgetxattr(fd, name, data); e != nil {
-			return nil, e
-		}
-		attrs[name] = data
-	}
-	return attrs, nil
 }

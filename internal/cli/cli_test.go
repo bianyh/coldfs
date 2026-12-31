@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -27,8 +28,14 @@ func refused(t *testing.T, args ...string) {
 	}
 }
 
+func protectedDir() string {
+	if runtime.GOOS == "windows" {
+		return os.Getenv("SystemRoot")
+	}
+	return "/etc"
+}
 func TestInvalidCommands(t *testing.T) {
-	for _, args := range [][]string{{"missing"}, {"init"}, {"export", "a"}, {"status", "a", "--html", "--json"}, {"status", "a", "--watch", "-1"}, {"scan", "--days"}, {"scan", "--days", "NaN", "a"}, {"scan", "a", "--level", "-2"}, {"restore", "a"}, {"restore", "--all", "a", "b"}, {"scan", "--unknown", "x"}, {"mount", "x", "y", "--interval", "0"}, {"init", "/etc/forbidden"}, {"mount", "/usr", "/bin"}} {
+	for _, args := range [][]string{{"missing"}, {"init"}, {"export", "a"}, {"status", "a", "--html", "--json"}, {"status", "a", "--watch", "-1"}, {"scan", "--days"}, {"scan", "--days", "NaN", "a"}, {"scan", "a", "--level", "-2"}, {"restore", "a"}, {"restore", "--all", "a", "b"}, {"scan", "--unknown", "x"}, {"mount", "x", "y", "--interval", "0"}, {"init", filepath.Join(protectedDir(), "forbidden")}, {"mount", "/usr", "/bin"}} {
 		refused(t, args...)
 	}
 	run(t, "--help")
@@ -60,7 +67,7 @@ func TestLifecycle(t *testing.T) {
 	run(t, "init", db)
 	refused(t, "init", db)
 	refused(t, "import", db, db)
-	refused(t, "import", db, "/etc")
+	refused(t, "import", db, protectedDir())
 	run(t, "import", db, src)
 	refused(t, "import", db, src)
 	if !strings.Contains(string(run(t, "ls", db, "/")), "-a") {

@@ -10,7 +10,6 @@ import (
 	"syscall"
 
 	"github.com/bianyh/coldfs/internal/guard"
-	"golang.org/x/sys/unix"
 )
 
 // stage creates a private sibling, then publishes it without replacing any
@@ -32,7 +31,7 @@ func (s *Store) stage(dst string, write func(string) error) error {
 		return err
 	}
 	parent := filepath.Dir(out)
-	tmp, err := os.MkdirTemp(parent, ".coldfs-stage-")
+	tmp, err := guard.TempDir(parent, ".coldfs-stage-")
 	if err != nil {
 		return err
 	}
@@ -45,7 +44,7 @@ func (s *Store) stage(dst string, write func(string) error) error {
 	if err = write(tmp); err != nil {
 		return err
 	}
-	if err = unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, out, unix.RENAME_NOREPLACE); err != nil {
+	if err = publish(tmp, out); err != nil {
 		return err
 	}
 	published = true
@@ -87,8 +86,11 @@ func (s *Store) Export(ctx context.Context, dst string) error {
 	})
 }
 func (s *Store) exportNode(ctx context.Context, tmp string, root *os.Root, name string, n Node) error {
-	times := []unix.Timespec{unix.NsecToTimespec(n.Atime), unix.NsecToTimespec(n.Mtime)}
-	if n.Kind() == unix.S_IFLNK {
+
+	if n.Kind() == syscall.S_IFLNK {
+		if !supportsSymlinks {
+			return fmt.Errorf("symbolic links cannot be exported on this platform")
+		}
 		target, err := s.Readlink(n.ID)
 		if err != nil {
 			return err
@@ -96,14 +98,14 @@ func (s *Store) exportNode(ctx context.Context, tmp string, root *os.Root, name 
 		if err = root.Symlink(target, name); err != nil {
 			return err
 		}
-		return unix.UtimesNanoAt(unix.AT_FDCWD, filepath.Join(tmp, name), times, unix.AT_SYMLINK_NOFOLLOW)
+		return linkTimes(filepath.Join(tmp, name), n)
 	}
 	var f *os.File
 	var err error
 	switch n.Kind() {
-	case unix.S_IFDIR:
+	case syscall.S_IFDIR:
 		f, err = root.Open(name)
-	case unix.S_IFREG:
+	case syscall.S_IFREG:
 		f, err = root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	default:
 		return ErrCorrupt
@@ -113,11 +115,14 @@ func (s *Store) exportNode(ctx context.Context, tmp string, root *os.Root, name 
 	}
 	defer f.Close()
 	if !n.IsDir() {
+		if err = prepareSparse(f, n); err != nil {
+			return err
+		}
 		if err = s.Stream(ctx, n, f, true); err != nil {
 			return err
 		}
 	}
-	fd := int(f.Fd())
+
 	names, err := s.ListXattr(n.ID)
 	if err != nil {
 		return err
@@ -127,17 +132,14 @@ func (s *Store) exportNode(ctx context.Context, tmp string, root *os.Root, name 
 		if e != nil {
 			return e
 		}
-		if e = unix.Fsetxattr(fd, attr, data, 0); e != nil {
+		if e = setExportAttr(f, attr, data); e != nil {
 			return e
 		}
 	}
-	if err = unix.Fchmod(fd, n.Mode&01777); err != nil {
+	if err = finishExport(f, filepath.Join(tmp, name), n); err != nil {
 		return err
 	}
-	if err = unix.UtimesNanoAt(fd, "", times, unix.AT_EMPTY_PATH); err != nil {
-		return err
-	}
-	return errors.Join(f.Sync(), f.Close())
+	return f.Close()
 }
 
 // Backup is an offline, independently checked copy. A WAL sidecar is never
@@ -173,7 +175,7 @@ func (s *Store) Backup(ctx context.Context, dst string) error {
 		if err = errors.Join(err, copy.Close()); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(dest, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+		f, err := openForSync(dest)
 		if err != nil {
 			return err
 		}

@@ -3,9 +3,8 @@ package store
 import (
 	"bytes"
 	"math/rand/v2"
+	"syscall"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 // Repeated small reads model faults inside the same logical block. A sequential
@@ -25,7 +24,7 @@ func BenchmarkRead(b *testing.B) {
 					s, err := Open(dir, 3*BlockSize)
 					must(b, err)
 					defer s.Close()
-					n, err := s.Create(Root, "data", unix.S_IFREG|0600, "")
+					n, err := s.Create(Root, "data", syscall.S_IFREG|0600, "")
 					must(b, err)
 					r := rand.NewChaCha8([32]byte{41})
 					part := make([]byte, BlockSize/4)

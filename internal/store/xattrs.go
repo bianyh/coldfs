@@ -6,8 +6,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 func validAttr(name string) bool {
@@ -51,7 +49,7 @@ func (s *Store) SetXattr(id uint64, name string, value []byte, flags uint32, rem
 	if len(value) > 65536 {
 		return syscall.E2BIG
 	}
-	if flags != 0 && flags != unix.XATTR_CREATE && flags != unix.XATTR_REPLACE {
+	if flags != 0 && flags != XattrCreate && flags != XattrReplace {
 		return syscall.EINVAL
 	}
 	if value == nil {
@@ -62,17 +60,17 @@ func (s *Store) SetXattr(id uint64, name string, value []byte, flags uint32, rem
 		if err != nil {
 			return err
 		}
-		if n.Kind() == unix.S_IFLNK {
+		if n.Kind() == syscall.S_IFLNK {
 			return syscall.EPERM
 		}
 		var present bool
 		if err = tx.QueryRow("SELECT EXISTS (SELECT 1 FROM xattrs WHERE ino=? AND name=?)", id, name).Scan(&present); err != nil {
 			return err
 		}
-		if !present && (remove || flags == unix.XATTR_REPLACE) {
+		if !present && (remove || flags == XattrReplace) {
 			return syscall.ENODATA
 		}
-		if present && flags == unix.XATTR_CREATE {
+		if present && flags == XattrCreate {
 			return syscall.EEXIST
 		}
 		if remove {

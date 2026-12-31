@@ -10,8 +10,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // Object IDs are AUTOINCREMENT and only enter the LRU from committed read
@@ -159,7 +157,7 @@ func (s *Store) read(ino uint64, p []byte, offset int64, cache *blockCache) (int
 			}
 			if !found {
 				found = true
-				if mode&unix.S_IFMT != unix.S_IFREG {
+				if mode&modeMask != syscall.S_IFREG {
 					return syscall.EISDIR
 				}
 				if size < 0 || size > MaxSize {
@@ -273,7 +271,7 @@ func (s *Store) writeTx(tx *sql.Tx, ino uint64, p []byte, offset int64, pack *pa
 	if err := tx.QueryRow("SELECT size,mode FROM nodes WHERE ino=?", ino).Scan(&size, &mode); err != nil {
 		return err
 	}
-	if mode&unix.S_IFMT != unix.S_IFREG {
+	if mode&modeMask != syscall.S_IFREG {
 		return syscall.EISDIR
 	}
 	for len(p) > 0 {
@@ -337,7 +335,7 @@ func (s *Store) Seek(ino uint64, offset int64, whence uint32) (int64, error) {
 		}
 		var idx int64
 		switch whence {
-		case unix.SEEK_DATA:
+		case SeekData:
 			err := tx.QueryRow("SELECT idx FROM blocks WHERE ino=? AND idx>=? ORDER BY idx LIMIT 1", ino, offset/BlockSize).Scan(&idx)
 			if errors.Is(err, sql.ErrNoRows) {
 				return syscall.ENXIO
@@ -346,7 +344,7 @@ func (s *Store) Seek(ino uint64, offset int64, whence uint32) (int64, error) {
 				return err
 			}
 			result = max(offset, idx*BlockSize)
-		case unix.SEEK_HOLE:
+		case SeekHole:
 			// The entire allocated block is classified as data, even if its
 			// trailing bytes are zero. EOF is always an implicit hole.
 			rows, err := tx.Query("SELECT idx FROM blocks WHERE ino=? AND idx>=? ORDER BY idx", ino, offset/BlockSize)

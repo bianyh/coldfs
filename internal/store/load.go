@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +12,9 @@ import (
 // During live maintenance, back off if Linux reports sustained CPU, memory
 // or I/O stalls. This is best effort: some kernels do not expose PSI.
 func stalled() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
 	for _, r := range []struct {
 		resource  string
 		threshold float64
