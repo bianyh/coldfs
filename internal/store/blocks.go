@@ -321,3 +321,9 @@ func (s *Store) Seek(ino uint64, offset int64, whence uint32) (int64, error) {
 	})
 	return result, err
 }
+
+func (s *Store) CacheUsage() (hits, misses uint64, used int64) {
+	s.cache.mu.Lock()
+	defer s.cache.mu.Unlock()
+	return s.cache.hits, s.cache.misses, s.cache.used
+}
