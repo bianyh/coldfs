@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      package:
+        description: Upload the tested native ZIP archives
+        type: boolean
+        default: false
       windows_seconds:
         description: Duration of the Windows Server 2025 WinFsp soak
         type: choice
@@ -68,3 +72,16 @@ jobs:
         env:
           DURATION: ${{ matrix.os == 'windows-2025' && inputs.windows_seconds || '0' }}
         run: python -B scripts/windows_soak.py bin/coldfs.exe --seconds $env:DURATION
+      - name: Check the Windows package and dependency inventory
+        if: inputs.package && matrix.os == 'windows-2025'
+        run: python -B scripts/package.py bin/coldfs.exe
+      - name: Check the macOS package and dependency inventory
+        if: inputs.package && runner.os == 'macOS'
+        run: python3 -B scripts/package.py bin/coldfs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.package && matrix.os != 'windows-2022'
+        with:
+          path: dist/*.zip
+          archive: false
+          retention-days: 14
+          if-no-files-found: error
