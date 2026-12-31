@@ -43,12 +43,15 @@ func (s *Store) encode(p *packer, hash, raw []byte) ([]byte, int, int, error) {
 }
 
 type importer struct {
-	s    *Store
-	opt  ImportOptions
-	enc  map[int]*packer
-	buf  []byte
-	now  int64
-	util int
+	tx           *sql.Tx
+	names, bytes int
+	started      time.Time
+	s            *Store
+	opt          ImportOptions
+	enc          map[int]*packer
+	buf          []byte
+	now          int64
+	util         int
 }
 
 func (im *importer) packFor(st unix.Stat_t, name string) (*packer, error) {
@@ -154,7 +157,7 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 			p.enc.Close()
 		}
 	}()
-	if err = im.directory(ctx, f, Root, st); err != nil {
+	if err = im.run(ctx, f, st); err != nil {
 		return err
 	}
 	return s.update(func(tx *sql.Tx) error {
@@ -168,6 +171,52 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 		_, e := tx.Exec("DELETE FROM staging; DELETE FROM state WHERE name='import'")
 		return e
 	})
+}
+
+// Group small files in bounded transactions. Checkpoints also persist the
+// verified prefix length during a multi-gigabyte import. Only the offline
+// importer may delay its commits, never the mounted write path.
+func (im *importer) run(ctx context.Context, f *os.File, st unix.Stat_t) error {
+	im.s.writer.Lock()
+	defer im.s.writer.Unlock()
+	defer func() {
+		if im.tx != nil {
+			im.tx.Rollback()
+		}
+	}()
+	if err := im.begin(); err != nil {
+		return err
+	}
+	if err := im.directory(ctx, f, Root, st); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return im.tx.Commit()
+}
+func (im *importer) begin() error {
+	disk, err := im.s.space()
+	if err != nil {
+		return err
+	}
+	if disk.free < (im.opt.Policy.ReserveMiB<<20)+(4<<20) {
+		return fmt.Errorf("import reserve reached: %w", syscall.ENOSPC)
+	}
+	im.names = 0
+	im.bytes = 0
+	im.started = time.Now()
+	im.tx, err = im.s.db.Begin()
+	return err
+}
+func (im *importer) checkpoint() error {
+	if im.names < 128 && im.bytes < 2<<20 && time.Since(im.started) < 500*time.Millisecond {
+		return nil
+	}
+	if err := im.tx.Commit(); err != nil {
+		return err
+	}
+	return im.begin()
 }
 
 func openSource(dirfd int, name string, directory, root bool) (*os.File, error) {
@@ -188,7 +237,7 @@ func openSource(dirfd int, name string, directory, root bool) (*os.File, error) 
 
 func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, before unix.Stat_t) error {
 	var recorded string
-	if err := im.s.db.QueryRow("SELECT stamp FROM staging WHERE ino=?", id).Scan(&recorded); err != nil {
+	if err := im.tx.QueryRow("SELECT stamp FROM staging WHERE ino=?", id).Scan(&recorded); err != nil {
 		return err
 	}
 	if recorded != stamp(before) {
@@ -211,10 +260,14 @@ func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, befo
 				return fmt.Errorf("%q: %w", name, err)
 			}
 			count++
+			im.names++
+			if err = im.checkpoint(); err != nil {
+				return err
+			}
 		}
 	}
 	var stored int
-	if err := im.s.db.QueryRow("SELECT count(*) FROM entries WHERE parent=?", id).Scan(&stored); err != nil {
+	if err := im.tx.QueryRow("SELECT count(*) FROM entries WHERE parent=?", id).Scan(&stored); err != nil {
 		return err
 	}
 	if stored != count {
@@ -255,7 +308,7 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 	}
 	var id uint64
 	var done bool
-	err := im.s.update(func(tx *sql.Tx) error {
+	err := func(tx *sql.Tx) error {
 		var key string
 		e := tx.QueryRow("SELECT ino,stamp,complete FROM staging WHERE source=?", sourceID(st)).Scan(&id, &key, &done)
 		if errors.Is(e, sql.ErrNoRows) {
@@ -287,7 +340,7 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 			return e
 		}
 		return addEntry(tx, parent, name, id, im.now)
-	})
+	}(im.tx)
 	if err != nil {
 		return err
 	}
@@ -302,7 +355,7 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 		if stamp(st) != stamp(after) {
 			return errors.New("symlink changed")
 		}
-		_, err = im.s.db.Exec("UPDATE staging SET complete=1 WHERE ino=?", id)
+		_, err = im.tx.Exec("UPDATE staging SET complete=1 WHERE ino=?", id)
 		return err
 	}
 	f, err := openSource(fd, name, kind == unix.S_IFDIR, false)
@@ -320,7 +373,7 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 	if kind == unix.S_IFDIR {
 		return im.directory(ctx, f, id, st)
 	}
-	n, err := im.s.Stat(id)
+	n, err := stat(im.tx, id)
 	if err != nil {
 		return err
 	}
@@ -350,10 +403,14 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 		if _, err = f.ReadAt(chunk, pos); err != nil {
 			return err
 		}
-		if err = im.s.write(id, chunk, pos, pack); err != nil {
+		if err = im.s.writeTx(im.tx, id, chunk, pos, pack); err != nil {
 			return err
 		}
 		pos += int64(len(chunk))
+		im.bytes += len(chunk)
+		if err = im.checkpoint(); err != nil {
+			return err
+		}
 	}
 	return im.finish(int(f.Fd()), id, st)
 }
@@ -374,18 +431,17 @@ func (im *importer) finish(fd int, id uint64, before unix.Stat_t) error {
 	if before.Mode&unix.S_IFMT == unix.S_IFDIR {
 		size = 0
 	}
-	return im.s.update(func(tx *sql.Tx) error {
-		for name, value := range attrs {
-			if _, e := tx.Exec("INSERT OR REPLACE INTO xattrs VALUES (?,?,?)", id, name, value); e != nil {
-				return e
-			}
-		}
-		if _, e := tx.Exec("UPDATE nodes SET mode=?,size=?,atime=?,mtime=?,ctime=?,last_use=? WHERE ino=?", before.Mode&^06000, size, before.Atim.Nano(), before.Mtim.Nano(), before.Ctim.Nano(), before.Atim.Nano(), id); e != nil {
+	tx := im.tx
+	for name, value := range attrs {
+		if _, e := tx.Exec("INSERT OR REPLACE INTO xattrs VALUES (?,?,?)", id, name, value); e != nil {
 			return e
 		}
-		_, e := tx.Exec("UPDATE staging SET complete=1 WHERE ino=?", id)
+	}
+	if _, e := tx.Exec("UPDATE nodes SET mode=?,size=?,atime=?,mtime=?,ctime=?,last_use=? WHERE ino=?", before.Mode&^06000, size, before.Atim.Nano(), before.Mtim.Nano(), before.Ctim.Nano(), before.Atim.Nano(), id); e != nil {
 		return e
-	})
+	}
+	_, e := tx.Exec("UPDATE staging SET complete=1 WHERE ino=?", id)
+	return e
 }
 
 func hostXattrs(fd int) (map[string][]byte, error) {

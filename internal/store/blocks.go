@@ -200,9 +200,9 @@ func (s *Store) replaceBlock(tx *sql.Tx, ino uint64, idx int64, raw []byte, pack
 }
 
 func (s *Store) Write(ino uint64, p []byte, offset int64) error {
-	return s.write(ino, p, offset, nil)
+	return s.update(func(tx *sql.Tx) error { return s.writeTx(tx, ino, p, offset, nil) })
 }
-func (s *Store) write(ino uint64, p []byte, offset int64, pack *packer) error {
+func (s *Store) writeTx(tx *sql.Tx, ino uint64, p []byte, offset int64, pack *packer) error {
 	if offset < 0 {
 		return syscall.EINVAL
 	}
@@ -212,39 +212,37 @@ func (s *Store) write(ino uint64, p []byte, offset int64, pack *packer) error {
 	if len(p) == 0 {
 		return nil
 	}
-	return s.update(func(tx *sql.Tx) error {
-		var size int64
-		var mode uint32
-		if err := tx.QueryRow("SELECT size,mode FROM nodes WHERE ino=?", ino).Scan(&size, &mode); err != nil {
-			return err
-		}
-		if mode&unix.S_IFMT != unix.S_IFREG {
-			return syscall.EISDIR
-		}
-		for len(p) > 0 {
-			idx := offset / BlockSize
-			off := int(offset % BlockSize)
-			n := min(len(p), BlockSize-off)
-			raw := p[:n]
-			if off != 0 || (n < BlockSize && offset+int64(n) < size) {
-				old, err := s.readBlock(tx, ino, idx, false)
-				if err != nil {
-					return err
-				}
-				raw = make([]byte, max(len(old), off+n))
-				copy(raw, old)
-				copy(raw[off:], p[:n])
-			}
-			if err := s.replaceBlock(tx, ino, idx, raw, pack); err != nil {
+	var size int64
+	var mode uint32
+	if err := tx.QueryRow("SELECT size,mode FROM nodes WHERE ino=?", ino).Scan(&size, &mode); err != nil {
+		return err
+	}
+	if mode&unix.S_IFMT != unix.S_IFREG {
+		return syscall.EISDIR
+	}
+	for len(p) > 0 {
+		idx := offset / BlockSize
+		off := int(offset % BlockSize)
+		n := min(len(p), BlockSize-off)
+		raw := p[:n]
+		if off != 0 || (n < BlockSize && offset+int64(n) < size) {
+			old, err := s.readBlock(tx, ino, idx, false)
+			if err != nil {
 				return err
 			}
-			p = p[n:]
-			offset += int64(n)
+			raw = make([]byte, max(len(old), off+n))
+			copy(raw, old)
+			copy(raw[off:], p[:n])
 		}
-		now := time.Now().UnixNano()
-		_, err := tx.Exec("UPDATE nodes SET size=max(size,?),mtime=?,ctime=?,last_use=?,generation=generation+1 WHERE ino=?", offset, now, now, now, ino)
-		return err
-	})
+		if err := s.replaceBlock(tx, ino, idx, raw, pack); err != nil {
+			return err
+		}
+		p = p[n:]
+		offset += int64(n)
+	}
+	now := time.Now().UnixNano()
+	_, err := tx.Exec("UPDATE nodes SET size=max(size,?),mtime=?,ctime=?,last_use=?,generation=generation+1 WHERE ino=?", offset, now, now, now, ino)
+	return err
 }
 
 func (s *Store) truncate(tx *sql.Tx, ino uint64, size int64) error {

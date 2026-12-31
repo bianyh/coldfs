@@ -107,3 +107,33 @@ func TestParallelScanAndWrite(t *testing.T) {
 	_, err := s.Check(t.Context())
 	must(t, err)
 }
+
+func TestResumeCommittedPrefix(t *testing.T) {
+	s := fresh(t)
+	root := t.TempDir()
+	name := filepath.Join(root, "big")
+	data := bytes.Repeat([]byte("important"), 600000)
+	must(t, os.WriteFile(name, data, 0600))
+	_, err := s.db.Exec("CREATE TRIGGER fault BEFORE INSERT ON blocks WHEN new.idx=17 BEGIN SELECT RAISE(ABORT,'injected after checkpoint'); END")
+	must(t, err)
+	opt := ImportOptions{Policy: immediate(), Compress: true}
+	if err = s.Import(t.Context(), root, opt); err == nil {
+		t.Fatal("missing injected failure")
+	}
+	if !errors.Is(s.Ready(), ErrIncomplete) {
+		t.Fatal("incomplete database accessible")
+	}
+	node, err := s.Resolve("big")
+	must(t, err)
+	if node.Size != 2<<20 {
+		t.Fatalf("unexpected committed prefix %d", node.Size)
+	}
+	_, err = s.db.Exec("DROP TRIGGER fault")
+	must(t, err)
+	opt.Resume = true
+	must(t, s.Import(t.Context(), root, opt))
+	_, err = s.Check(t.Context())
+	must(t, err)
+	_, err = s.Compare(t.Context(), root)
+	must(t, err)
+}
