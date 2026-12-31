@@ -23,7 +23,7 @@ func fresh(t testing.TB) *Store {
 	t.Helper()
 	d := filepath.Join(t.TempDir(), "private? #库")
 	must(t, Init(d))
-	s, err := Open(d, 2*BlockSize)
+	s, err := Open(d, 3*BlockSize)
 	must(t, err)
 	t.Cleanup(func() { must(t, s.Close()) })
 	return s

@@ -151,7 +151,7 @@ func (s *Store) Read(ino uint64, p []byte, offset int64) (int, error) {
 
 // replaceBlock uses the same transaction for a new object, deletion of an
 // old mapping and insertion of the new one. Unrepresented bytes are zero.
-func (s *Store) replaceBlock(tx *sql.Tx, ino uint64, idx int64, raw []byte) error {
+func (s *Store) replaceBlock(tx *sql.Tx, ino uint64, idx int64, raw []byte, pack *packer) error {
 	raw = bytes.TrimRight(raw, "\x00")
 	var id int64
 	if len(raw) > 0 {
@@ -160,7 +160,11 @@ func (s *Store) replaceBlock(tx *sql.Tx, ino uint64, idx int64, raw []byte) erro
 		err := tx.QueryRow("SELECT id,raw_size,codec,payload FROM objects WHERE digest=?", hash[:]).Scan(&id, &o.size, &o.codec, &o.data)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			r, e := tx.Exec("INSERT INTO objects(digest,raw_size,codec,payload) VALUES (?,?,0,?)", hash[:], len(raw), raw)
+			payload, codec, tried, e := s.encode(pack, hash[:], raw)
+			if e != nil {
+				return e
+			}
+			r, e := tx.Exec("INSERT INTO objects(digest,raw_size,codec,attempted,payload) VALUES (?,?,?,?,?)", hash[:], len(raw), codec, tried, payload)
 			if e != nil {
 				return e
 			}
@@ -196,6 +200,9 @@ func (s *Store) replaceBlock(tx *sql.Tx, ino uint64, idx int64, raw []byte) erro
 }
 
 func (s *Store) Write(ino uint64, p []byte, offset int64) error {
+	return s.write(ino, p, offset, nil)
+}
+func (s *Store) write(ino uint64, p []byte, offset int64, pack *packer) error {
 	if offset < 0 {
 		return syscall.EINVAL
 	}
@@ -228,7 +235,7 @@ func (s *Store) Write(ino uint64, p []byte, offset int64) error {
 				copy(raw, old)
 				copy(raw[off:], p[:n])
 			}
-			if err := s.replaceBlock(tx, ino, idx, raw); err != nil {
+			if err := s.replaceBlock(tx, ino, idx, raw, pack); err != nil {
 				return err
 			}
 			p = p[n:]
@@ -253,7 +260,7 @@ func (s *Store) truncate(tx *sql.Tx, ino uint64, size int64) error {
 			return err
 		}
 		if int64(len(old)) > rem {
-			if err = s.replaceBlock(tx, ino, size/BlockSize, old[:rem]); err != nil {
+			if err = s.replaceBlock(tx, ino, size/BlockSize, old[:rem], nil); err != nil {
 				return err
 			}
 		}

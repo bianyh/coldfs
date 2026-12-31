@@ -82,3 +82,11 @@ WHEN length(new.payload)<>length(old.payload) BEGIN
     (SELECT count(*) FROM blocks WHERE object=new.id AND ino=nodes.ino)
   WHERE ino IN (SELECT ino FROM blocks WHERE object=new.id);
 END;
+
+-- Only populated while a resumable offline import is in progress.
+CREATE TABLE staging (
+  ino INTEGER PRIMARY KEY REFERENCES nodes ON DELETE CASCADE,
+  source TEXT NOT NULL UNIQUE,
+  stamp TEXT NOT NULL,
+  complete INTEGER NOT NULL DEFAULT 0
+) STRICT;
