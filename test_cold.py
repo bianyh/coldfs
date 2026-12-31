@@ -1,0 +1,101 @@
+"""Offline end-to-end tests, including recovery without the Go runtime or FUSE."""
+import ctypes as ct
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+BASE = Path(__file__).resolve().parent
+BIN = BASE / "bin/coldfs"
+RECOVER = BASE / "tools/recover.py"
+
+
+def run(*args):
+    return subprocess.check_output([BIN, *args], timeout=60)
+
+
+def legacy_frame(data):
+    lib = ct.CDLL("libzstd.so.1")
+    func = lib.ZSTD_compress
+    func.argtypes = (ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_int)
+    func.restype = ct.c_size_t
+    buf = ct.create_string_buffer(2 * len(data) + 1024)
+    size = func(buf, len(buf), data, len(data), 3)
+    if size > len(buf):
+        raise ValueError("Zstd test fixture creation failed")
+    return buf.raw[:size]
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.db = self.base / "store"
+        self.src = self.base / "input"
+        self.out = self.base / "output"
+        self.src.mkdir()
+        self.raw = b"0123456789" * 300_000
+
+    def test_v1_to_v2(self):
+        self.db.mkdir(mode=0o700)
+        (self.db / "cold-v1").touch()
+        data = self.db / "data"
+        data.mkdir()
+        (data / "plain").write_bytes(b"raw")
+        os.setxattr(data / "plain", "user.coldfs", b"raw1")
+        payload, index = bytearray(), bytearray(8)
+        for start in range(0, len(self.raw), 1 << 20):
+            payload.extend(legacy_frame(self.raw[start:start + (1 << 20)]))
+            index.extend(struct.pack("<Q", len(payload)))
+        (data / "compressed").write_bytes(payload + index)
+        os.setxattr(data / "compressed", "user.coldfs", struct.pack(
+            "<4sQ32s", b"ZST1", len(self.raw), hashlib.sha256(index).digest()))
+        subprocess.run([sys.executable, BASE / "cold.py", "export", self.db, self.out], check=True)
+        self.assertEqual((self.out / "compressed").read_bytes(), self.raw)
+        self.assertEqual((self.out / "plain").read_bytes(), b"raw")
+        new = self.base / "new"
+        run("init", new)
+        run("import", new, self.out, "--compress", "--days", "0")
+        self.assertEqual(run("cat", new, "/compressed"), self.raw)
+
+    def test_recovery(self):
+        path = self.src / "原始"
+        path.write_bytes(self.raw)
+        os.link(path, self.src / "link")
+        (self.src / "symbol").symlink_to("link")
+        os.setxattr(path, "user.note", b"ok")
+        with (self.src / "zero").open("wb") as f:
+            f.truncate(1 << 30)
+        run("init", self.db)
+        run("import", self.db, self.src, "--compress", "--days", "0")
+        info = json.loads(run("status", self.db, "--json"))
+        self.assertGreater(info["compressed_blocks"], 0)
+        subprocess.run([sys.executable, "-I", "-S", RECOVER, self.db, self.out], check=True)
+        self.assertTrue((self.out / "原始").samefile(self.out / "link"))
+        self.assertEqual(os.getxattr(self.out / "link", "user.note"), b"ok")
+        self.assertEqual((self.out / "zero").stat().st_size, 1 << 30)
+        self.assertEqual((self.out / "symbol").read_bytes(), self.raw)
+
+    def test_recovery_refuses_damaged_block(self):
+        (self.src / "bad").write_bytes(self.raw)
+        run("init", self.db)
+        run("import", self.db, self.src)
+        con = sqlite3.connect(self.db / "coldfs.db")
+        with con:
+            con.execute("UPDATE objects SET payload=zeroblob(length(payload))")
+        con.close()
+        for command in ([sys.executable, RECOVER, self.db, self.out], [BIN, "export", self.db, self.out]):
+            result = subprocess.run(command, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

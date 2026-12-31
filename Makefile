@@ -1,0 +1,33 @@
+GO ?= go
+PYTHON ?= python3
+VERSION ?= $(shell git describe --always --dirty --tags 2>/dev/null || echo dev)
+TAGS := sqlite_omit_load_extension
+export CGO_ENABLED := 1
+
+.PHONY: all build test race lint integration bench clean
+all: build
+
+build:
+	mkdir -p bin
+	$(GO) build -trimpath -buildvcs=false -tags $(TAGS) -ldflags "-X main.version=$(VERSION)" -o bin/coldfs ./cmd/coldfs
+
+test: build
+	$(GO) test -tags $(TAGS) -count=1 ./...
+	$(PYTHON) -m unittest -v test_cold
+
+race:
+	$(GO) test -tags $(TAGS) -race -count=1 ./...
+
+lint:
+	$(GO) mod verify
+	$(GO) vet -tags $(TAGS) ./...
+	test -z "$$(gofmt -l cmd internal)"
+
+integration: build
+	$(PYTHON) scripts/mount_test.py bin/coldfs
+
+bench: build
+	$(PYTHON) scripts/benchmark.py
+
+clean:
+	rm -f bin/coldfs
