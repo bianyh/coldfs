@@ -13,7 +13,9 @@ import (
 const noAtime = unix.O_NOATIME
 
 // Use the directory descriptor to keep long store paths within sockaddr_un.
-func socketPath(d *os.File) string { return fmt.Sprintf("/proc/self/fd/%d/%s", d.Fd(), socketName) }
+func socketPath(d *os.File, _ bool) (string, error) {
+	return fmt.Sprintf("/proc/self/fd/%d/%s", d.Fd(), socketName), nil
+}
 
 func prepareWorker() (<-chan os.Signal, func()) {
 	// With a locked goroutine the thread-local nice value does not

@@ -41,10 +41,17 @@ func View(dir, point string, disjoint ...string) (string, error) {
 const socketName = "runtime.sock"
 
 func dialStatus(d *os.File) (net.Conn, error) {
-	return net.DialTimeout("unix", socketPath(d), 500*time.Millisecond)
+	path, err := socketPath(d, false)
+	if err != nil {
+		return nil, err
+	}
+	return net.DialTimeout("unix", path, 500*time.Millisecond)
 }
 func listenStatus(d *os.File) (net.Listener, error) {
-	path := socketPath(d)
+	path, err := socketPath(d, true)
+	if err != nil {
+		return nil, err
+	}
 	if info, e := os.Lstat(path); e == nil && info.Mode()&os.ModeSocket != 0 {
 		if err := os.Remove(path); err != nil {
 			return nil, err

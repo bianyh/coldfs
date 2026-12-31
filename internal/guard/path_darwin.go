@@ -32,7 +32,7 @@ func platformAllowed(p string) error {
 			return fmt.Errorf("refusing shared directory %q", root)
 		}
 	}
-	if h, e := os.UserHomeDir(); e == nil && (strings.EqualFold(h, p) || Contains(h+"/Library", p)) {
+	if h, e := os.UserHomeDir(); e == nil && (strings.EqualFold(normalizePath(h), p) || Contains(filepath.Join(normalizePath(h), "Library"), p)) {
 		return errors.New("protected home or application data")
 	}
 	return nil

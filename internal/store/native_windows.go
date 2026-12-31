@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/bianyh/coldfs/internal/guard"
 	"golang.org/x/sys/windows"
@@ -78,11 +79,11 @@ func spaceAt(path string) (storageInfo, error) {
 }
 
 func allocation(h windows.Handle) (int64, error) {
-	var info [24]byte // FILE_STANDARD_INFO, AllocationSize at offset zero
-	if err := windows.GetFileInformationByHandleEx(h, windows.FileStandardInfo, &info[0], uint32(len(info))); err != nil {
-		return 0, err
+	var info [3]int64 // FILE_STANDARD_INFO, AllocationSize at offset zero
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return 0, fmt.Errorf("FileStandardInfo: %w", err)
 	}
-	return int64(binary.LittleEndian.Uint64(info[:])), nil
+	return info[0], nil
 }
 
 func allocatedBytes(path string, _ os.FileInfo) (int64, error) {
@@ -133,11 +134,10 @@ func finishExport(f *os.File, path string, n Node) error {
 func nextData(f *os.File, pos int64) (int64, error) {
 	// FSCTL_QUERY_ALLOCATED_RANGES returns the first extent also on
 	// ERROR_MORE_DATA. Query only one extent and advance with the importer.
-	var query, extent [16]byte
-	binary.LittleEndian.PutUint64(query[:], uint64(pos))
-	binary.LittleEndian.PutUint64(query[8:], uint64(MaxSize-pos))
+	query := [2]int64{pos, MaxSize - pos}
+	var extent [2]int64
 	var count uint32
-	err := windows.DeviceIoControl(windows.Handle(f.Fd()), windows.FSCTL_QUERY_ALLOCATED_RANGES, &query[0], 16, &extent[0], 16, &count, nil)
+	err := windows.DeviceIoControl(windows.Handle(f.Fd()), windows.FSCTL_QUERY_ALLOCATED_RANGES, (*byte)(unsafe.Pointer(&query)), 16, (*byte)(unsafe.Pointer(&extent)), 16, &count, nil)
 	if err != nil && !errors.Is(err, windows.ERROR_MORE_DATA) {
 		return 0, err
 	}
@@ -147,7 +147,7 @@ func nextData(f *os.File, pos int64) (int64, error) {
 	if count != 16 {
 		return 0, syscall.EIO
 	}
-	return max(pos, int64(binary.LittleEndian.Uint64(extent[:]))), nil
+	return max(pos, extent[0]), nil
 }
 
 func childPath(parent *os.File, name string) (string, error) {
@@ -172,7 +172,7 @@ func openSource(parent *os.File, name string, directory bool) (*os.File, error) 
 	// Do not share delete or write access while importing this handle.
 	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if err != nil {
-		return nil, err
+		return nil, &os.PathError{Op: "CreateFile source", Path: path, Err: err}
 	}
 	var st windows.ByHandleFileInformation
 	if err = windows.GetFileInformationByHandle(h, &st); err == nil {
@@ -199,11 +199,16 @@ func statChild(parent *os.File, name string, out *sourceInfo) error {
 	defer windows.CloseHandle(h)
 	return statHandle(h, out)
 }
-func sourceStat(f *os.File, out *sourceInfo) error { return statHandle(windows.Handle(f.Fd()), out) }
+func sourceStat(f *os.File, out *sourceInfo) error {
+	if err := statHandle(windows.Handle(f.Fd()), out); err != nil {
+		return &os.PathError{Op: "stat NTFS source", Path: f.Name(), Err: err}
+	}
+	return nil
+}
 func statHandle(h windows.Handle, out *sourceInfo) error {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
+		return fmt.Errorf("GetFileInformationByHandle: %w", err)
 	}
 	attr := info.FileAttributes
 	if attr&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_ENCRYPTED|windows.FILE_ATTRIBUTE_OFFLINE|
@@ -211,7 +216,7 @@ func statHandle(h windows.Handle, out *sourceInfo) error {
 		return errors.New("refusing a reparse point, encrypted, cloud-only or system file")
 	}
 	if err := guard.OwnsHandle(h); err != nil {
-		return err
+		return fmt.Errorf("check source ownership: %w", err)
 	}
 	mode := uint32(syscall.S_IFREG | 0700)
 	size := int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
@@ -229,11 +234,13 @@ func statHandle(h windows.Handle, out *sourceInfo) error {
 		}
 	}
 	// FILE_BASIC_INFO.ChangeTime covers metadata edits across a resume.
-	var basic [40]byte
-	if err := windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, &basic[0], uint32(len(basic))); err != nil {
-		return err
+	// NtQueryInformationFile expects naturally aligned output. A byte
+	// array on a Go stack can be unaligned, even on 64-bit Windows.
+	var basic [5]uint64
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))); err != nil {
+		return fmt.Errorf("FileBasicInfo: %w", err)
 	}
-	change := windows.Filetime{LowDateTime: binary.LittleEndian.Uint32(basic[24:]), HighDateTime: binary.LittleEndian.Uint32(basic[28:])}
+	change := windows.Filetime{LowDateTime: uint32(basic[3]), HighDateTime: uint32(basic[3] >> 32)}
 	*out = sourceInfo{Dev: uint64(info.VolumeSerialNumber), Ino: uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow),
 		Nlink: uint64(info.NumberOfLinks), Uid: uint32(os.Geteuid()), Mode: mode, Size: size, Blocks: allocated / 512,
 		Atime: info.LastAccessTime.Nanoseconds(), Mtime: info.LastWriteTime.Nanoseconds(), Ctime: change.Nanoseconds()}
@@ -245,7 +252,8 @@ func statHandle(h windows.Handle, out *sourceInfo) error {
 func hostXattrs(f *os.File) (map[string][]byte, error) {
 	// FILE_STREAM_INFO with space for the unnamed stream. A longer buffer
 	// or multiple entries would imply at least one unsupported named stream.
-	var data [1024]byte
+	var storage [128]uint64
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&storage)), int(unsafe.Sizeof(storage)))
 	err := windows.GetFileInformationByHandleEx(windows.Handle(f.Fd()), windows.FileStreamInfo, &data[0], uint32(len(data)))
 	if errors.Is(err, windows.ERROR_HANDLE_EOF) {
 		return nil, nil

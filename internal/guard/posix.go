@@ -26,11 +26,12 @@ func allowed(path string) error {
 		return fmt.Errorf("refusing system or shared directory %q", path)
 	}
 	for _, p := range system {
-		if Contains(p, path) {
+		if Contains(normalizePath(p), path) {
 			return fmt.Errorf("protected system path %q", p)
 		}
 	}
 	if h, err := os.UserHomeDir(); err == nil && h != "/" {
+		h = normalizePath(h)
 		if path == h {
 			return errors.New("refusing the entire home directory")
 		}
