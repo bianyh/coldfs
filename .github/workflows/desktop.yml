@@ -4,6 +4,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      windows_seconds:
+        description: Duration of the Windows Server 2025 WinFsp soak
+        type: choice
+        options: ["0", "600", "3600", "10800", "14400"]
+        default: "0"
 
 permissions:
   contents: read
@@ -12,11 +18,11 @@ jobs:
   native:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 270 || 18 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15]
+        os: [windows-2025, windows-2022, macos-15]
     env:
       CGO_ENABLED: "1"
       GOFLAGS: "-tags=sqlite_omit_load_extension -buildvcs=false"
@@ -57,3 +63,8 @@ jobs:
         if: runner.os == 'Windows' && !cancelled()
         timeout-minutes: 5
         run: python -B scripts/windows_mount_test.py bin/coldfs.exe
+      - name: WinFsp concurrent writes, mapped updates and durability
+        if: runner.os == 'Windows'
+        env:
+          DURATION: ${{ matrix.os == 'windows-2025' && inputs.windows_seconds || '0' }}
+        run: python -B scripts/windows_soak.py bin/coldfs.exe --seconds $env:DURATION
