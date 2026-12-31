@@ -185,7 +185,7 @@ func (in *inventory) inspect(name string, f *os.File, st sourceInfo, n Node) err
 			if e != nil {
 				return e
 			}
-			in.policy.hints.order(names)
+			in.policy.hints.order(in.ctx, fd, names)
 			for _, child := range names {
 				if err = in.ctx.Err(); err != nil {
 					return err

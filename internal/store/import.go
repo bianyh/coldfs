@@ -248,7 +248,7 @@ func (im *importer) directory(ctx context.Context, dir *os.File, id uint64, befo
 		if err != nil {
 			return err
 		}
-		im.hints.order(names)
+		im.hints.order(ctx, dir, names)
 		for _, name := range names {
 			if err = ctx.Err(); err != nil {
 				return err

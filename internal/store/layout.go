@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"os"
-	"slices"
 )
 
 // A layout is the optional short first block of a v3 file. Zero is the
@@ -74,15 +73,6 @@ const (
 type sampler struct {
 	prefix  [1 << 16]bool
 	samples map[[16]byte][32]byte
-}
-
-// Filesystem enumeration can be hash ordered. Group nearby names in a
-// fixed-size page before deciding which revision supplies the reference
-// boundaries. Planning and import use the same ordering and memory limit.
-func (a *sampler) order(names []string) {
-	if a != nil {
-		slices.Sort(names)
-	}
 }
 
 func (a *sampler) choose(f *os.File, size int64, buf []byte) (layout, error) {
