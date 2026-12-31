@@ -34,7 +34,7 @@ progress{width:100%;height:.85rem;accent-color:var(--accent);margin:.2rem 0 .8re
 {{if .Live}}{{if .Live.Error}}<p class="alert">{{.Live.Error}}</p>{{end}}{{end}}
 <main>
 <section class="hero row">
-<div><small>Physical allocation</small><h1>{{bytes .Allocated}}</h1><small>Including database and journals</small></div>
+<div><small>Physical allocation</small><h1>{{bytes .Allocated}}</h1><small>{{if .Logical}}{{percent .Allocated .Logical}} of logical size · {{end}}Including database and journals</small></div>
 <div><small>Logical size</small><br><b>{{bytes .Logical}}</b><br><small>{{.Files}} files · {{.Directories}} directories · {{.Symlinks}} links</small></div>
 </section>
 <div class="grid">

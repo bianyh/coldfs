@@ -160,7 +160,8 @@ func TestPlanAndVerify(t *testing.T) {
 	must(t, s.Import(t.Context(), root, ImportOptions{Policy: p, Compress: true}))
 	got, err := s.Stats()
 	must(t, err)
-	if got.Stored != r.Payload {
+	if got.Stored != r.Payload || got.DedupSaved != r.DedupSaved || got.CompressionSaved != r.ZstdSaved ||
+		r.DedupSaved == 0 || r.ZstdSaved == 0 || r.Payload+r.DedupSaved+r.ZstdSaved != r.Logical {
 		t.Fatal("wrong estimate", r, got)
 	}
 	_, err = s.Compare(t.Context(), root)
@@ -181,4 +182,22 @@ func TestPlanRejectsSpecial(t *testing.T) {
 	if err == nil || r.Problems != 1 {
 		t.Fatal(r, err)
 	}
+}
+
+func TestSetIDRootIsRefusedBeforeImport(t *testing.T) {
+	s := fresh(t)
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, 0700|os.ModeSetgid))
+	fi, err := os.Stat(dir)
+	must(t, err)
+	if fi.Mode()&os.ModeSetgid == 0 {
+		t.Skip("filesystem discarded setgid")
+	}
+	if _, err = Plan(t.Context(), dir, immediate(), false); err == nil {
+		t.Fatal("allowed a set-ID root")
+	}
+	if err = s.Import(t.Context(), dir, ImportOptions{Policy: immediate()}); err == nil {
+		t.Fatal("imported a set-ID root")
+	}
+	must(t, s.Ready())
 }

@@ -82,6 +82,13 @@ func newEncoder(level int) (*zstd.Encoder, error) {
 }
 
 func sourceID(st unix.Stat_t) string { return fmt.Sprintf("%d:%d", st.Dev, st.Ino) }
+func checkOwner(st unix.Stat_t) error {
+	if st.Uid != uint32(os.Geteuid()) || st.Mode&06000 != 0 {
+		return errors.New("refusing foreign-owned or set-ID source")
+	}
+	return nil
+}
+
 func stamp(st unix.Stat_t) string {
 	return fmt.Sprintf("%s:%d:%d:%d:%d", sourceID(st), st.Mode, st.Size, st.Mtim.Nano(), st.Ctim.Nano())
 }
@@ -114,6 +121,9 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 	defer f.Close()
 	var st unix.Stat_t
 	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+		return err
+	}
+	if err = checkOwner(st); err != nil {
 		return err
 	}
 	key := fmt.Sprintf("%x:%s", root, sourceID(st))
@@ -284,8 +294,8 @@ func (im *importer) entry(ctx context.Context, fd int, parent uint64, name strin
 	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if st.Uid != uint32(os.Geteuid()) || st.Mode&06000 != 0 {
-		return errors.New("refusing foreign-owned or set-ID source")
+	if err := checkOwner(st); err != nil {
+		return err
 	}
 	kind := st.Mode & unix.S_IFMT
 	var target any

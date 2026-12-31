@@ -48,6 +48,14 @@ func human(n int64) string {
 	}
 	return fmt.Sprintf("%.2f %s", val, units[i])
 }
+
+func percent(a, b int64) string {
+	if b == 0 {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.2f%%", 100*float64(a)/float64(b))
+}
+
 func (r snapshot) Mode() string {
 	if r.Importing {
 		return "Incomplete import"
@@ -86,12 +94,13 @@ func status(ctx context.Context, path string, w io.Writer, o options) error {
 Files               %d    directories %d    symlinks %d
 Logical size        %s
 Physical allocation %s   (database, WAL and shared memory)
+Physical / logical  %s
 Unique payloads     %s
 Deduplication       %s saved
 Compression         %s saved
 Blocks              %d unique, %d compressed, %d references
 Unlinked inodes     %d
-`, r.Mode(), r.Files, r.Directories, r.Symlinks, human(r.Logical), human(r.Allocated), human(r.Stored), human(r.DedupSaved), human(r.CompressionSaved), r.Objects, r.Compressed, r.Blocks, r.Orphans)
+`, r.Mode(), r.Files, r.Directories, r.Symlinks, human(r.Logical), human(r.Allocated), percent(r.Allocated, r.Logical), human(r.Stored), human(r.DedupSaved), human(r.CompressionSaved), r.Objects, r.Compressed, r.Blocks, r.Orphans)
 			fmt.Fprintln(w, "Age since use       Logical data     Files")
 			for _, band := range r.Age {
 				fmt.Fprintf(w, "  %-17s %-16s %d\n", band.Label, human(band.Bytes), band.Files)
@@ -121,11 +130,6 @@ Unlinked inodes     %d
 var page string
 
 var dashboard = template.Must(template.New("status").Funcs(template.FuncMap{
-	"bytes": human,
-	"percent": func(a, b int64) string {
-		if b == 0 {
-			return "0%"
-		}
-		return fmt.Sprintf("%.1f%%", 100*float64(a)/float64(b))
-	},
+	"bytes":   human,
+	"percent": percent,
 }).Parse(page))

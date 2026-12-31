@@ -26,6 +26,8 @@ type Inventory struct {
 	Eligible     int64    `json:"eligible_bytes"`
 	Estimated    bool     `json:"estimated"`
 	Payload      int64    `json:"estimated_payload_bytes"`
+	DedupSaved   int64    `json:"estimated_dedup_saved_bytes"`
+	ZstdSaved    int64    `json:"estimated_compression_saved_bytes"`
 	WindowResets int      `json:"dedup_window_resets"`
 	Problems     int      `json:"problems"`
 	Examples     []string `json:"examples,omitempty"`
@@ -101,6 +103,9 @@ func (in *inventory) run(src string) (Inventory, error) {
 	defer f.Close()
 	var st unix.Stat_t
 	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+		return in.Inventory, err
+	}
+	if err = checkOwner(st); err != nil {
 		return in.Inventory, err
 	}
 	in.links = make(map[string]uint64)
@@ -234,8 +239,8 @@ func (in *inventory) entry(fd int, parent uint64, base, rel string) error {
 	if err := unix.Fstatat(fd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if st.Uid != uint32(os.Geteuid()) || st.Mode&06000 != 0 {
-		return errors.New("foreign-owned or set-ID")
+	if err := checkOwner(st); err != nil {
+		return err
 	}
 	var n Node
 	var err error
@@ -362,6 +367,7 @@ func (in *inventory) estimate(buf []byte, pack *packer) {
 		}
 		digest := sha256.Sum256(raw)
 		if _, ok := in.hashes[digest]; ok {
+			in.DedupSaved += int64(len(raw))
 			continue
 		}
 		if len(in.hashes) >= 262144 {
@@ -377,5 +383,6 @@ func (in *inventory) estimate(buf []byte, pack *packer) {
 			}
 		}
 		in.Payload += int64(size)
+		in.ZstdSaved += int64(len(raw) - size)
 	}
 }

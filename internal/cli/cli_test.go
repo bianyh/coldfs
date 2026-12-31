@@ -53,6 +53,10 @@ func TestLifecycle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "-a"), data, 0644); err != nil {
 		t.Fatal(err)
 	}
+	preview := run(t, "plan", src, "--estimate", "--days", "0")
+	if !bytes.Contains(preview, []byte("from Zstd")) || !bytes.Contains(preview, []byte("payload / source allocation")) {
+		t.Fatal(string(preview))
+	}
 	run(t, "init", db)
 	refused(t, "init", db)
 	refused(t, "import", db, db)
@@ -103,4 +107,15 @@ func TestLifecycle(t *testing.T) {
 	}
 	refused(t, "export", db, dst)
 	refused(t, "export", db, filepath.Join(db, "inside"))
+}
+
+func TestPercent(t *testing.T) {
+	for _, c := range []struct {
+		n, d int64
+		want string
+	}{{0, 0, "n/a"}, {100, 0, "n/a"}, {1, 3, "33.33%"}, {5, 4, "125.00%"}} {
+		if got := percent(c.n, c.d); got != c.want {
+			t.Errorf("percent(%d,%d) = %q, want %q", c.n, c.d, got, c.want)
+		}
+	}
 }

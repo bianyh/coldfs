@@ -401,6 +401,8 @@ func inventory(out io.Writer, r store.Inventory, problem error, jsonMode, verify
 	}
 	if r.Estimated {
 		fmt.Fprintf(out, "Estimated unique payload: %s (excludes SQLite overhead and journal, dedup window resets: %d)\n", human(r.Payload), r.WindowResets)
+		fmt.Fprintf(out, "Estimated savings: %s from deduplication, %s from Zstd\n", human(r.DedupSaved), human(r.ZstdSaved))
+		fmt.Fprintf(out, "Payload / logical: %s, payload / source allocation: %s\n", percent(r.Payload, r.Logical), percent(r.Payload, r.Allocated))
 	}
 	for _, e := range r.Examples {
 		fmt.Fprintln(out, e)
