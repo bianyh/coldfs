@@ -1,0 +1,314 @@
+// Package store implements the ColdFS v2 transaction and storage format.
+package store
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/bianyh/coldfs/internal/guard"
+	"github.com/klauspost/compress/zstd"
+	"github.com/mattn/go-sqlite3"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	BlockSize            = 128 << 10
+	MaxSize              = 1 << 60
+	Root          uint64 = 1
+	dbName               = "coldfs.db"
+	schemaVersion        = 2
+	applicationID        = 0x43465332
+)
+
+//go:embed schema.sql
+var schema string
+
+var (
+	ErrCorrupt    = errors.New("ColdFS integrity failure")
+	ErrBusy       = errors.New("store is in use")
+	ErrIncomplete = errors.New("unfinished import: use import --resume with the same source")
+)
+
+type Store struct {
+	Dir     string
+	db      *sql.DB
+	lock    *os.File
+	writer  sync.Mutex
+	decoder *zstd.Decoder
+	cache   *blockCache
+	// Hold life across opening an inode and unlink/reap. A reference is kept
+	// until the last descriptor and kernel lookup have gone away.
+	life     sync.Mutex
+	refs     map[uint64]reference
+	pending  map[uint64]use
+	scanMu   sync.Mutex
+	readonly bool
+}
+
+type reference struct {
+	opens, lookups uint64
+	orphan         bool
+}
+type use struct {
+	when  int64
+	count int
+	atime bool
+}
+
+func syncDir(p string) error {
+	dir, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+// Init never reuses a directory or opens an existing DB with mode=rwc.
+func Init(path string) error {
+	dir, err := guard.Path(path, true)
+	if err != nil {
+		return err
+	}
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(filepath.Join(dir, dbName), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err = file.Close(); err != nil {
+		return err
+	}
+	db, err := connect(dir, false)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("PRAGMA auto_vacuum=FULL; VACUUM; PRAGMA journal_mode=WAL;"); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	now := time.Now().UnixNano()
+	if _, err = tx.Exec("INSERT INTO nodes(ino,mode,links,atime,mtime,ctime,last_use) VALUES (1,?,1,?,?,?,?)", syscall.S_IFDIR|0700, now, now, now, now); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if err = db.Close(); err != nil {
+		return err
+	}
+	if err = syncDir(dir); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dir))
+}
+
+func connect(dir string, ro bool) (*sql.DB, error) {
+	u := url.URL{Scheme: "file", Path: filepath.Join(dir, dbName)}
+	mode := "rw"
+	if ro {
+		mode = "ro"
+	}
+	// A single serialized writer and concurrent WAL readers. Do not enable
+	// shared-cache mode: it substitutes table locks for snapshot isolation.
+	u.RawQuery = "mode=" + mode + "&_busy_timeout=5000&_foreign_keys=on&_synchronous=FULL&_cache_size=-4096&_mutex=full"
+	db, err := sql.Open("sqlite3", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
+	return db, nil
+}
+
+func Open(path string, cacheBytes int64) (*Store, error) { return open(path, cacheBytes, false) }
+
+// Inspect is for short-lived read snapshots, including during a mount.
+func Inspect(path string) (*Store, error) { return open(path, 0, true) }
+
+func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
+	dir, err := guard.Path(path, false)
+	if err != nil {
+		return nil, err
+	}
+	if err = guard.SecureDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	var db *sql.DB
+	defer func() {
+		if err != nil {
+			if db != nil {
+				db.Close()
+			}
+			lock.Close()
+		}
+	}()
+	if !ro {
+		if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			if errors.Is(err, unix.EWOULDBLOCK) {
+				return nil, ErrBusy
+			}
+			return nil, err
+		}
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		var st unix.Stat_t
+		e := unix.Lstat(filepath.Join(dir, dbName+suffix), &st)
+		if suffix != "" && errors.Is(e, unix.ENOENT) {
+			continue
+		}
+		if e != nil {
+			return nil, e
+		}
+		if st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 {
+			return nil, fmt.Errorf("unsafe store file %s%s", dbName, suffix)
+		}
+	}
+	db, err = connect(dir, ro)
+	if err != nil {
+		return nil, err
+	}
+	var app, ver int
+	var journal string
+	for _, q := range []struct {
+		pragma string
+		dest   any
+	}{{"application_id", &app}, {"user_version", &ver}, {"journal_mode", &journal}} {
+		if err = db.QueryRow("PRAGMA " + q.pragma).Scan(q.dest); err != nil {
+			return nil, err
+		}
+	}
+	if app != applicationID || ver != schemaVersion || journal != "wal" {
+		return nil, fmt.Errorf("not a supported ColdFS v2 store (app=%x version=%d journal=%q)", app, ver, journal)
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(BlockSize), zstd.WithDecodeAllCapLimit(true))
+	if err != nil {
+		return nil, err
+	}
+	s = &Store{Dir: dir, db: db, lock: lock, decoder: dec, cache: newCache(cacheBytes), refs: make(map[uint64]reference), pending: make(map[uint64]use), readonly: ro}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	var err error
+	if !s.readonly {
+		err = s.FlushAccess()
+	}
+	s.decoder.Close()
+	return errors.Join(err, s.db.Close(), s.lock.Close())
+}
+
+type query interface {
+	QueryRow(string, ...any) *sql.Row
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func (s *Store) update(fn func(*sql.Tx) error) error {
+	if s.readonly {
+		return syscall.EROFS
+	}
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (s *Store) view(fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return fn(tx)
+}
+
+func Errno(err error) syscall.Errno {
+	if err == nil {
+		return 0
+	}
+	var e syscall.Errno
+	if errors.As(err, &e) {
+		return e
+	}
+	var sq sqlite3.Error
+	if errors.As(err, &sq) {
+		switch sq.Code {
+		case sqlite3.ErrFull:
+			return syscall.ENOSPC
+		case sqlite3.ErrBusy, sqlite3.ErrLocked:
+			return syscall.EBUSY
+		case sqlite3.ErrReadonly:
+			return syscall.EROFS
+		case sqlite3.ErrTooBig:
+			return syscall.EFBIG
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return syscall.ENOENT
+	}
+	return syscall.EIO
+}
+
+func (s *Store) Ready() error {
+	var n int
+	if err := s.db.QueryRow("SELECT count(*) FROM state WHERE name='import'").Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrIncomplete
+	}
+	return nil
+}
+
+// Reap removes unlinked inodes left by a crashed process. Only call it
+// before serving the first request. Each deletion is its own transaction.
+func (s *Store) Reap() error {
+	for {
+		var id uint64
+		err := s.db.QueryRow("SELECT ino FROM nodes WHERE links=0 AND ino>1 LIMIT 1").Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err = s.reap(id); err != nil {
+			return err
+		}
+	}
+}
+func (s *Store) reap(id uint64) error {
+	return s.update(func(tx *sql.Tx) error {
+		_, err := tx.Exec("DELETE FROM nodes WHERE links=0 AND ino=? AND ino>1", id)
+		return err
+	})
+}
