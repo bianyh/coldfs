@@ -1,0 +1,10 @@
+/.local/
+/.deps/
+__pycache__/
+/bin/
+/dist/
+*.prof
+*.test
+*.sqlite*
+coverage.*
+/bench-results/
