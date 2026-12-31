@@ -40,8 +40,11 @@ def measure(root, reads):
 
     def launch():
         start = time.perf_counter_ns()
+        # Capture the pipe so communicate waits for EOF. A timed wait()
+        # alone uses exponential polling on some Python versions, rounding
+        # short launches up to roughly 15, 31 or 63 milliseconds.
         subprocess.run([root / "python", "-S", "-B", "-c", CODE, root],
-                       cwd=root, env=env, timeout=30, check=True)
+                       cwd=root, env=env, stdout=subprocess.PIPE, timeout=30, check=True)
         return (time.perf_counter_ns() - start) / 1e6
 
     result = {
