@@ -17,6 +17,7 @@ python3 scripts/benchmark.py --mib 256
 - 需要 Go 1.26.x、C 编译器、Linux、Make、Python 3.10+、SQLite 3.37+、libzstd。默认使用 CGO 编译项目锁定的 SQLite，并禁用动态加载 SQLite 扩展。
 - 集成测试以普通用户调用 `fusermount3`，临时测试盘请留出至少 1 GiB 空间，支持目录锁、user xattr、稀疏文件及执行程序。测试中会创建一个有空洞的 4 GiB 文件。测试会强制结束自己创建的挂载进程。
 - 单元测试包含确定性随机写入和截断、硬链接和匿名打开文件、重命名交换、稀疏孔洞、重复块写时分离、压缩竞态、低收益跳过、热度提升、扫描取消、校验失败、SQLite 容量上限、事务回滚、批量导入断点、系统路径和还原工具。
+- `go test -tags sqlite_omit_load_extension -run '^$' -bench BenchmarkRead -count=3 ./internal/store` 直接测量存储引擎，分别覆盖在单块中反复读取不同的 4 KiB 页和跨越缓存容量的顺序读取。该测试不经过 FUSE。
 - 可用 `go test ./internal/guard -fuzz=FuzzValidName -fuzztime=30s` 对路径组件做额外的随机测试。
 - `scripts/mount_test.py` 先检查解释器、Python 源模块、原生扩展和数据文件确实有压缩块，再从挂载目录启动 Python 并确认加载了同目录里的扩展。还测试了 mmap 共享写、跨块更新、fsync、并发追加、锁、目录翻页、软硬链接、截断、只读挂载、noexec、SIGKILL 后卸载重挂及导出。
 - `scripts/stress_test.py` 通过 `manage` 导入并挂载，确认跨块随机读取和自动展开热文件。4 个线程在 48 个文件上累计执行 480 轮读写，包含截断、硬链接、持有文件描述符时替换同名文件。后台每轮扫描间隔 1 秒。每轮操作都与独立的内存模型比较，最后卸载、校验并逐字节比对导出的文件。

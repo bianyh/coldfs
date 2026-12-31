@@ -186,3 +186,32 @@ func TestReclamationDoesNotDeleteOpenOrSharedData(t *testing.T) {
 	_, err = s.Check(t.Context())
 	must(t, err)
 }
+
+func TestWarmCacheDoesNotMaskCorruptStorage(t *testing.T) {
+	for _, compressed := range []bool{false, true} {
+		s := fresh(t)
+		source := t.TempDir()
+		data := bytes.Repeat([]byte("ok"), BlockSize/2)
+		must(t, os.WriteFile(filepath.Join(source, "data"), data, 0600))
+		must(t, s.Import(t.Context(), source, ImportOptions{Policy: immediate(), Compress: compressed}))
+		node, err := s.Resolve("data")
+		must(t, err)
+		content(t, s, node.ID, data)
+		content(t, s, node.ID, data)
+		hits, misses, used := s.CacheUsage()
+		if hits != 1 || misses != 1 || used == 0 {
+			t.Fatalf("unexpected cache state: %d hits, %d misses, %d bytes", hits, misses, used)
+		}
+		_, err = s.db.Exec("UPDATE objects SET payload=zeroblob(length(payload))")
+		must(t, err)
+		if r, err := s.Compare(t.Context(), source); err == nil || r.Problems != 1 {
+			t.Fatalf("verify accepted corrupt storage: %+v %v", r, err)
+		}
+		if _, err = s.Check(t.Context()); !errors.Is(err, ErrCorrupt) {
+			t.Fatal(err)
+		}
+		if err = s.Write(node.ID, []byte{1}, 4); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("modified corrupt block: %v", err)
+		}
+	}
+}

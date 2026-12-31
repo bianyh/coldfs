@@ -336,7 +336,8 @@ func (in *inventory) contents(f *os.File, st unix.Stat_t, id uint64, pack *packe
 			return err
 		}
 		if in.match != nil {
-			n, err := in.match.Read(id, in.stored[:len(buf)], pos)
+			// A verification pass must detect disk damage even after a warm read.
+			n, err := in.match.read(id, in.stored[:len(buf)], pos, nil)
 			if err != nil {
 				return err
 			}

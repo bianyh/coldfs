@@ -179,3 +179,69 @@ func TestTransactionRollback(t *testing.T) {
 	}
 	content(t, s, id, []byte("initial"))
 }
+
+func TestCachedReadSnapshot(t *testing.T) {
+	s := fresh(t)
+	id := file(t, s, "snapshots")
+	a := bytes.Repeat([]byte("x"), BlockSize*3)
+	b := bytes.Repeat([]byte("y"), len(a))
+	must(t, s.Write(id, a, 0))
+	content(t, s, id, a)
+	// Every replacement drops the old object's last reference. A read must
+	// never join mappings from two WAL snapshots or reuse a deleted ID.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 50 {
+			data := b
+			if i%2 == 1 {
+				data = a
+			}
+			if err := s.Write(id, data, 0); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	for range 3 {
+		wg.Go(func() {
+			dst := make([]byte, len(a)-17)
+			for range 80 {
+				n, err := s.Read(id, dst, 17)
+				if err != nil || n != len(dst) || (!bytes.Equal(dst, a[17:]) && !bytes.Equal(dst, b[17:])) {
+					t.Errorf("inconsistent read: n=%d err=%v", n, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	content(t, s, id, a)
+	if _, _, used := s.CacheUsage(); used > s.cache.limit {
+		t.Fatalf("cache limit exceeded: %d", used)
+	}
+}
+
+func TestReadHoleAndShortTail(t *testing.T) {
+	s := fresh(t)
+	id := file(t, s, "sparse")
+	must(t, s.Write(id, []byte("hello"), 0))
+	must(t, s.Write(id, []byte("world"), BlockSize*3+1))
+	buf := bytes.Repeat([]byte{8}, 2*BlockSize+12)
+	n, err := s.Read(id, buf, BlockSize-1)
+	must(t, err)
+	if n != 2*BlockSize+7 || !bytes.Equal(buf[:n-5], make([]byte, n-5)) ||
+		string(buf[n-5:n]) != "world" || buf[n] != 8 {
+		t.Fatalf("bad sparse range length or data: %d", n)
+	}
+	for _, offset := range []int64{3*BlockSize + 6, MaxSize, 1<<63 - 1} {
+		n, err = s.Read(id, buf, offset)
+		must(t, err)
+		if n != 0 {
+			t.Fatal("read past EOF")
+		}
+	}
+	_, err = s.Read(id, nil, -1)
+	if !errors.Is(err, syscall.EINVAL) {
+		t.Fatal(err)
+	}
+}

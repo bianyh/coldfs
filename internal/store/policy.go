@@ -241,7 +241,7 @@ func (s *Store) convert(x plan, sel selection, enc map[int]*zstd.Encoder) (delta
 	if err != nil {
 		return
 	}
-	raw, err := s.decode(o, false)
+	raw, err := s.decode(o)
 	if err != nil {
 		return
 	}
@@ -263,7 +263,7 @@ func (s *Store) convert(x plan, sel selection, enc map[int]*zstd.Encoder) (delta
 			check := o
 			check.data = payload
 			check.codec = x.target
-			if _, err = s.decode(check, false); err != nil {
+			if _, err = s.decode(check); err != nil {
 				return
 			}
 		}

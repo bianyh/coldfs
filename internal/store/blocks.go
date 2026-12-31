@@ -14,27 +14,28 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// No mutable file offsets are used as cache keys. A concurrent replacement,
-// rename or truncate cannot make a cached value visible under another digest.
+// Object IDs are AUTOINCREMENT and only enter the LRU from committed read
+// snapshots. A live object can change representation but never its bytes.
+// Replacing a mapping cannot expose stale bytes, even after delete + create.
 type blockCache struct {
 	mu           sync.Mutex
 	limit, used  int64
 	lru          list.List
-	byHash       map[[32]byte]*list.Element
+	byID         map[int64]*list.Element
 	hits, misses uint64
 }
 type cached struct {
-	key [32]byte
+	key int64
 	raw []byte
 }
 
 func newCache(limit int64) *blockCache {
-	return &blockCache{limit: limit, byHash: make(map[[32]byte]*list.Element)}
+	return &blockCache{limit: limit, byID: make(map[int64]*list.Element)}
 }
-func (c *blockCache) get(k [32]byte) []byte {
+func (c *blockCache) get(k int64) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := c.byHash[k]
+	e := c.byID[k]
 	if e == nil {
 		c.misses++
 		return nil
@@ -43,22 +44,22 @@ func (c *blockCache) get(k [32]byte) []byte {
 	c.hits++
 	return e.Value.(cached).raw
 }
-func (c *blockCache) add(k [32]byte, raw []byte) {
+func (c *blockCache) add(k int64, raw []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cost := int64(cap(raw) + 160)
-	if cost > c.limit || c.byHash[k] != nil {
+	if cost > c.limit || c.byID[k] != nil {
 		return
 	}
 	for c.used+cost > c.limit {
 		e := c.lru.Back()
 		v := e.Value.(cached)
 		c.used -= int64(cap(v.raw) + 160)
-		delete(c.byHash, v.key)
+		delete(c.byID, v.key)
 		c.lru.Remove(e)
 	}
 	c.used += cost
-	c.byHash[k] = c.lru.PushFront(cached{k, raw})
+	c.byID[k] = c.lru.PushFront(cached{k, raw})
 }
 
 type object struct {
@@ -68,18 +69,13 @@ type object struct {
 	data        []byte
 }
 
-func (s *Store) decode(o object, cache bool) ([]byte, error) {
+func (s *Store) decode(o object) ([]byte, error) {
 	if o.size < 1 || o.size > BlockSize || len(o.digest) != 32 || o.codec < 0 || o.codec > 19 || len(o.data) > BlockSize || len(o.data) == 0 {
 		return nil, fmt.Errorf("%w: invalid header for object %d", ErrCorrupt, o.id)
 	}
 	key := [32]byte(o.digest)
 	raw := o.data
 	if o.codec > 0 {
-		if cache {
-			if p := s.cache.get(key); p != nil && len(p) == o.size {
-				return p, nil
-			}
-		}
 		var err error
 		raw, err = s.decoder.DecodeAll(o.data, make([]byte, 0, o.size))
 		if err != nil {
@@ -89,13 +85,10 @@ func (s *Store) decode(o object, cache bool) ([]byte, error) {
 	if len(raw) != o.size || sha256.Sum256(raw) != key {
 		return nil, fmt.Errorf("%w: digest mismatch in object %d", ErrCorrupt, o.id)
 	}
-	if cache && o.codec > 0 {
-		s.cache.add(key, raw)
-	}
 	return raw, nil
 }
 
-func (s *Store) readBlock(q query, ino uint64, idx int64, cache bool) ([]byte, error) {
+func (s *Store) readBlock(q query, ino uint64, idx int64) ([]byte, error) {
 	var o object
 	err := q.QueryRow(`SELECT o.id,o.digest,o.raw_size,o.codec,o.payload
  FROM blocks b LEFT JOIN objects o ON b.object=o.id WHERE b.ino=? AND b.idx=?`, ino, idx).Scan(&o.id, &o.digest, &o.size, &o.codec, &o.data)
@@ -105,41 +98,104 @@ func (s *Store) readBlock(q query, ino uint64, idx int64, cache bool) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	return s.decode(o, cache)
+	return s.decode(o)
 }
 
-// Read uses a single WAL snapshot, including the size check. Sparse ranges
-// and the unused portion following a short block are zero-filled.
+// readObject is for the read path only. Mutations, integrity checks and
+// offline export always re-read and verify the backing representation.
+func (s *Store) readObject(tx *sql.Tx, id int64, cache *blockCache) ([]byte, error) {
+	if cache != nil {
+		if raw := cache.get(id); raw != nil {
+			return raw, nil
+		}
+	}
+	o := object{id: id}
+	err := tx.QueryRow("SELECT digest,raw_size,codec,payload FROM objects WHERE id=?", id).
+		Scan(&o.digest, &o.size, &o.codec, &o.data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: missing object %d", ErrCorrupt, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	raw, err := s.decode(o)
+	if err != nil {
+		return nil, err
+	}
+	if cache != nil {
+		cache.add(id, raw)
+	}
+	return raw, nil
+}
+
+// Read takes one WAL snapshot of the file and its range of mappings. The
+// index lookup is independent of payload size. Cache hits need no blob I/O.
+// A missing mapping or unused suffix of a short block reads back as zero.
 func (s *Store) Read(ino uint64, p []byte, offset int64) (int, error) {
+	return s.read(ino, p, offset, s.cache)
+}
+
+func (s *Store) read(ino uint64, p []byte, offset int64, cache *blockCache) (int, error) {
 	if offset < 0 {
 		return 0, syscall.EINVAL
 	}
 	n := 0
 	err := s.view(func(tx *sql.Tx) error {
-		var size int64
-		var mode uint32
-		if err := tx.QueryRow("SELECT size,mode FROM nodes WHERE ino=?", ino).Scan(&size, &mode); err != nil {
+		end := offset + min(int64(len(p)), MaxSize-offset)
+		rows, err := tx.Query(`SELECT n.size,n.mode,b.idx,b.object FROM nodes n
+ LEFT JOIN blocks b ON b.ino=n.ino AND b.idx BETWEEN ? AND ?
+ WHERE n.ino=?`, offset/BlockSize, (end-1)/BlockSize, ino)
+		if err != nil {
 			return err
 		}
-		if mode&unix.S_IFMT != unix.S_IFREG {
-			return syscall.EISDIR
-		}
-		if offset >= size {
-			return nil
-		}
-		p = p[:min(int64(len(p)), size-offset)]
-		clear(p)
-		for n < len(p) {
-			pos := offset + int64(n)
-			off := int(pos % BlockSize)
-			raw, err := s.readBlock(tx, ino, pos/BlockSize, true)
+		defer rows.Close()
+		var size int64
+		var mode uint32
+		var idx, id sql.NullInt64
+		found := false
+		for rows.Next() {
+			if err = rows.Scan(&size, &mode, &idx, &id); err != nil {
+				return err
+			}
+			if !found {
+				found = true
+				if mode&unix.S_IFMT != unix.S_IFREG {
+					return syscall.EISDIR
+				}
+				if size < 0 || size > MaxSize {
+					return ErrCorrupt
+				}
+				if offset >= size || len(p) == 0 {
+					return nil
+				}
+				n = int(min(int64(len(p)), size-offset))
+				p = p[:n]
+				clear(p)
+			}
+			if !idx.Valid {
+				continue
+			}
+			if !id.Valid || idx.Int64 > size/BlockSize {
+				return ErrCorrupt
+			}
+			raw, err := s.readObject(tx, id.Int64, cache)
 			if err != nil {
 				return err
 			}
-			if off < len(raw) {
-				copy(p[n:], raw[off:])
+			base := idx.Int64 * BlockSize
+			if base+int64(len(raw)) > size {
+				return ErrCorrupt
 			}
-			n += min(len(p)-n, BlockSize-off)
+			first := max(base, offset)
+			if first-base < int64(len(raw)) {
+				copy(p[first-offset:], raw[first-base:])
+			}
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		if !found {
+			return sql.ErrNoRows
 		}
 		return nil
 	})
@@ -179,7 +235,7 @@ func (s *Store) replaceBlock(tx *sql.Tx, ino uint64, idx int64, raw []byte, pack
 			// on an already corrupt object.
 			o.digest = hash[:]
 			o.id = id
-			old, e := s.decode(o, false)
+			old, e := s.decode(o)
 			if e != nil {
 				return e
 			}
@@ -226,7 +282,7 @@ func (s *Store) writeTx(tx *sql.Tx, ino uint64, p []byte, offset int64, pack *pa
 		n := min(len(p), BlockSize-off)
 		raw := p[:n]
 		if off != 0 || (n < BlockSize && offset+int64(n) < size) {
-			old, err := s.readBlock(tx, ino, idx, false)
+			old, err := s.readBlock(tx, ino, idx)
 			if err != nil {
 				return err
 			}
@@ -253,7 +309,7 @@ func (s *Store) truncate(tx *sql.Tx, ino uint64, size int64) error {
 		return err
 	}
 	if rem := size % BlockSize; rem != 0 {
-		old, err := s.readBlock(tx, ino, size/BlockSize, false)
+		old, err := s.readBlock(tx, ino, size/BlockSize)
 		if err != nil {
 			return err
 		}

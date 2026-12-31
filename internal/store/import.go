@@ -38,7 +38,7 @@ func (s *Store) encode(p *packer, hash, raw []byte) ([]byte, int, int, error) {
 	if len(payload) >= len(raw) || len(payload)*100 > len(raw)*(100-p.gain) {
 		return raw, 0, tried, nil
 	}
-	_, err := s.decode(object{digest: hash, size: len(raw), codec: p.level, data: payload}, false)
+	_, err := s.decode(object{digest: hash, size: len(raw), codec: p.level, data: payload})
 	return payload, p.level, tried, err
 }
 

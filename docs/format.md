@@ -25,7 +25,9 @@ Offsets map to 131072-byte logical blocks. `blocks(ino,idx)` identifies an objec
 
 Only full equal prefixes share an object. A digest hit is decoded, verified and compared byte for byte before another reference is allowed. Deduplication is scoped to one store, aligned to fixed block boundaries. An insertion that shifts many offsets may reduce sharing. Trigger-maintained reference counts keep objects alive until the last mapping is removed. Optional derived counters in newer v2 stores support efficient status queries. Checks recompute those values.
 
-A write that covers part of a block verifies and merges the old bytes. Writes spanning multiple blocks commit all affected mappings, references, file length and timestamps in a single transaction **per kernel request**. A large application write may be split by Linux. Expanding a sparse file does not allocate zeros. Shrinking it removes blocks past EOF and trims any surviving tail. The cache is indexed by content digest. Changing a mapping cannot make an old cache entry represent new contents.
+A write that covers part of a block verifies and merges the old bytes. Writes spanning multiple blocks commit all affected mappings, references, file length and timestamps in a single transaction **per kernel request**. A large application write may be split by Linux. Expanding a sparse file does not allocate zeros. Shrinking it removes blocks past EOF and trims any surviving tail.
+
+The read cache holds verified bytes from both raw and compressed representations. Its key is the immutable, non-recycled object ID in a committed WAL snapshot. A hit only needs the mapping index and inode metadata. Writes never change an existing object's logical bytes. Integrity checks, migration comparisons, offline export and partial writes bypass the read cache. As with the kernel page cache, a warm read alone cannot prove that the backing storage is healthy.
 
 ## Policy conversions
 

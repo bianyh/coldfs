@@ -206,7 +206,7 @@ func (s *Store) Check(ctx context.Context) (r CheckResult, err error) {
 			if e = rows.Scan(&o.id, &o.digest, &o.size, &o.codec, &o.data); e != nil {
 				return e
 			}
-			if _, e = s.decode(o, false); e != nil {
+			if _, e = s.decode(o); e != nil {
 				return e
 			}
 			r.Bytes += int64(o.size)
@@ -274,7 +274,7 @@ func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) er
 		if err = gap(idx*BlockSize - pos); err != nil {
 			return err
 		}
-		data, e := s.decode(o, false)
+		data, e := s.decode(o)
 		if e != nil {
 			return e
 		}

@@ -87,7 +87,7 @@ bin/coldfs check "$D/store"
 | 磁盘使用率达到 85% / 95% | 闲置门槛分别缩短到一半 / 四分之一 |
 | 系统资源紧张 | 根据 Linux PSI 暂停后台扫描，恢复后继续 |
 
-默认仅处理至少 1 MiB 的文件。扫描在挂载后启动一次，每次完成后等待 6 小时。每个块最大 128 KiB，解压缓存预算 64 MiB。完整参数见 [examples/policy.json](examples/policy.json)。
+默认仅处理至少 1 MiB 的文件。扫描在挂载后启动一次，每次完成后等待 6 小时。每个块最大 128 KiB，读缓存预算 64 MiB。完整参数见 [examples/policy.json](examples/policy.json)。
 
 ```sh
 bin/coldfs policy > my-policy.json
