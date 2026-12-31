@@ -299,6 +299,14 @@ func (s *Store) convert(x plan, sel selection, enc map[int]*zstd.Encoder) (delta
 	return
 }
 
+func closeEncoders(enc map[int]*zstd.Encoder, result *error) {
+	for _, e := range enc {
+		if err := e.Close(); err != nil {
+			*result = errors.Join(*result, err)
+		}
+	}
+}
+
 func (s *Store) Scan(ctx context.Context, p Policy, opt ScanOptions) (report ScanReport, err error) {
 	report.DryRun = opt.DryRun
 	if err = p.Validate(); err != nil {
@@ -322,11 +330,7 @@ func (s *Store) Scan(ctx context.Context, p Policy, opt ScanOptions) (report Sca
 	}
 	sel := selection{p: p, now: time.Now().UnixNano(), util: disk.usedPercent, restore: opt.Restore}
 	enc := make(map[int]*zstd.Encoder)
-	defer func() {
-		for _, e := range enc {
-			e.Close()
-		}
-	}()
+	defer closeEncoders(enc, &err)
 	var last, stop int64
 	if err = s.db.QueryRow("SELECT coalesce(max(id),0) FROM objects").Scan(&stop); err != nil {
 		return

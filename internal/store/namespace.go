@@ -36,6 +36,10 @@ type scanner interface{ Scan(...any) error }
 
 func scanNode(r scanner) (n Node, err error) {
 	err = r.Scan(&n.ID, &n.Mode, &n.Size, &n.Allocated, &n.Links, &n.Subdirs, &n.Atime, &n.Mtime, &n.Ctime, &n.LastUse, &n.Hits, &n.Generation)
+	if err == nil && (n.ID == 0 || n.Size < 0 || n.Size > MaxSize || n.Allocated < 0 ||
+		n.Allocated > MaxSize || n.Subdirs > ^uint32(0)-2) {
+		return Node{}, ErrCorrupt
+	}
 	return
 }
 func stat(q query, id uint64) (Node, error) {
@@ -172,6 +176,9 @@ func (s *Store) Create(p uint64, name string, mode uint32, target string) (Node,
 		id, err := r.LastInsertId()
 		if err != nil {
 			return err
+		}
+		if id <= 1 {
+			return ErrCorrupt
 		}
 		if err = addEntry(tx, p, name, uint64(id), now); err != nil {
 			return err

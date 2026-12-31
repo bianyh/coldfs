@@ -17,17 +17,16 @@ const supportsSymlinks = true
 func sqlitePath(path string) string { return path }
 
 func lockStore(dir string, ro bool) (*os.File, error) {
-	f, err := os.Open(dir)
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
 	if !ro {
 		if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			f.Close()
 			if errors.Is(err, unix.EWOULDBLOCK) {
-				return nil, ErrBusy
+				err = ErrBusy
 			}
-			return nil, err
+			return nil, errors.Join(err, f.Close())
 		}
 	}
 	return f, nil
@@ -50,7 +49,7 @@ func linkTimes(path string, n Node) error {
 }
 
 func posixStat(st unix.Stat_t) sourceInfo {
-	return sourceInfo{Dev: uint64(st.Dev), Ino: st.Ino, Nlink: uint64(st.Nlink), Mode: uint32(st.Mode), Uid: st.Uid,
+	return sourceInfo{Dev: uint64(st.Dev), Ino: st.Ino, Nlink: uint64(st.Nlink), Mode: uint32(st.Mode), Uid: int64(st.Uid),
 		Size: st.Size, Blocks: st.Blocks, Atime: st.Atim.Nano(), Mtime: st.Mtim.Nano(), Ctime: st.Ctim.Nano()}
 }
 
@@ -77,7 +76,7 @@ func nextData(f *os.File, pos int64) (int64, error) {
 	return unix.Seek(int(f.Fd()), pos, unix.SEEK_DATA)
 }
 func syncDir(p string) error {
-	dir, err := os.Open(p)
+	dir, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
@@ -90,10 +89,7 @@ func spaceAt(path string) (storageInfo, error) {
 	if err := unix.Statfs(path, &st); err != nil {
 		return storageInfo{}, err
 	}
-	if st.Blocks == 0 {
-		return storageInfo{}, syscall.EIO
-	}
-	return storageInfo{int64(st.Bavail) * int64(st.Bsize), int(100 * (st.Blocks - st.Bavail) / st.Blocks)}, nil
+	return volumeSpace(st.Blocks, st.Bavail, int64(st.Bsize))
 }
 
 func hostXattrs(f *os.File) (map[string][]byte, error) {

@@ -76,7 +76,7 @@ func Path(arg string, newDir bool) (string, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return "", syscall.ENOTDIR
 	}
-	if !newDir && st.Uid != uint32(os.Geteuid()) {
+	if !newDir && int64(st.Uid) != int64(os.Geteuid()) {
 		return "", fmt.Errorf("directory %q must belong to the current user", p)
 	}
 	if err = checkMount(p); err != nil {
@@ -91,7 +91,7 @@ func SecureDir(path string) error {
 	if err := unix.Lstat(path, &st); err != nil {
 		return err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0077 != 0 || st.Uid != uint32(os.Geteuid()) {
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0077 != 0 || int64(st.Uid) != int64(os.Geteuid()) {
 		return fmt.Errorf("expected a private store owned by this user (chmod 700): %q", path)
 	}
 	return nil
@@ -104,7 +104,7 @@ func StoreFile(path string) error {
 	if err := unix.Lstat(path, &st); err != nil {
 		return err
 	}
-	if st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 {
+	if int64(st.Uid) != int64(os.Geteuid()) || st.Nlink != 1 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 {
 		return fmt.Errorf("unsafe store file %q", filepath.Base(path))
 	}
 	return nil

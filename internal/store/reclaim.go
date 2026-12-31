@@ -192,11 +192,7 @@ func (s *Store) reclaimPass(ctx context.Context, sel selection, opt ReclaimOptio
 		return err
 	}
 	enc := make(map[int]*zstd.Encoder)
-	defer func() {
-		for _, e := range enc {
-			e.Close()
-		}
-	}()
+	defer closeEncoders(enc, &err)
 	limit := limiter{rate: sel.p.MiBPerSecond}
 	var last, sinceMeasure int64
 	for {

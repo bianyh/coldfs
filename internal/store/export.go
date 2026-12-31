@@ -161,8 +161,7 @@ func (s *Store) Backup(ctx context.Context, dst string) error {
 			return err
 		}
 		if _, err = clone.Exec("PRAGMA journal_mode=WAL"); err != nil {
-			clone.Close()
-			return err
+			return errors.Join(err, clone.Close())
 		}
 		if err = clone.Close(); err != nil {
 			return err

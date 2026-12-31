@@ -144,12 +144,13 @@ func Path(arg string, newDir bool) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
-	buf := make([]uint16, 32768)
-	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+	const capacity = 32768
+	buf := make([]uint16, capacity)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], capacity, 0)
 	if err != nil {
 		return "", err
 	}
-	if n == 0 || n >= uint32(len(buf)) {
+	if n == 0 || n >= capacity {
 		return "", syscall.ENAMETOOLONG
 	}
 	real := strings.TrimPrefix(windows.UTF16ToString(buf[:n]), "\\\\?\\")
@@ -271,12 +272,21 @@ func privateObject(path string, directory bool) error {
 		if err = windows.GetAce(acl, i, &ace); err != nil {
 			return err
 		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
 			return errors.New("unexpected store access rule")
 		}
 		// GetAce returns an ACCESS_ALLOWED_ACE whose variable-length SID starts
-		// at SidStart and is owned by the descriptor.
+		// at SidStart and is owned by the descriptor. Check that its fixed
+		// header and all 32-bit subauthorities fit before invoking SID APIs.
+		const sidOffset = int(unsafe.Offsetof(windows.ACCESS_ALLOWED_ACE{}.SidStart))
+		remaining := int(ace.Header.AceSize) - sidOffset
+		if remaining < 8 || 8+4*int((ace.SidStart>>8)&0xff) > remaining {
+			return errors.New("truncated store access rule")
+		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if !sid.IsValid() {
+			return errors.New("invalid store access SID")
+		}
 		if !sid.Equals(user) && !sid.IsWellKnown(windows.WinLocalSystemSid) {
 			return errors.New("store ACL must allow only the current user and SYSTEM")
 		}

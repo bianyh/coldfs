@@ -59,7 +59,7 @@ func Plan(ctx context.Context, src string, p Policy, estimate bool) (Inventory, 
 	return PlanWithLayout(ctx, src, p, estimate, false)
 }
 
-func PlanWithLayout(ctx context.Context, src string, p Policy, estimate, alignShifts bool) (Inventory, error) {
+func PlanWithLayout(ctx context.Context, src string, p Policy, estimate, alignShifts bool) (result Inventory, err error) {
 	if alignShifts && !estimate {
 		return Inventory{}, errors.New("--align-shifts requires --estimate for plan")
 	}
@@ -68,11 +68,7 @@ func PlanWithLayout(ctx context.Context, src string, p Policy, estimate, alignSh
 	}
 	in := &inventory{ctx: ctx, hashes: make(map[[32]byte]struct{})}
 	in.policy = importer{opt: ImportOptions{Policy: p, Compress: true}, enc: make(map[int]*packer), now: time.Now().UnixNano()}
-	defer func() {
-		for _, p := range in.policy.enc {
-			p.enc.Close()
-		}
-	}()
+	defer in.policy.closePackers(&err)
 	if alignShifts {
 		in.policy.hints = &sampler{}
 	}

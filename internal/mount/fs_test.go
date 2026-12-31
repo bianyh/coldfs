@@ -220,3 +220,25 @@ func TestMountGuards(t *testing.T) {
 		t.Fatal("non-empty view")
 	}
 }
+
+func TestRejectRequestOffsetOverflow(t *testing.T) {
+	f := fsForTest(t)
+	in := create(t, f, "valid")
+	for _, off := range []uint64{store.MaxSize + 1, 1 << 63, ^uint64(0)} {
+		large := fuse.Status(syscall.EFBIG)
+		if _, rc := f.Read(nil, &fuse.ReadIn{InHeader: in, Offset: off}, make([]byte, 1)); rc != large {
+			t.Fatal(off, rc)
+		}
+		if _, rc := f.Write(nil, &fuse.WriteIn{InHeader: in, Offset: off}, []byte{1}); rc != large {
+			t.Fatal(off, rc)
+		}
+		if rc := f.Lseek(nil, &fuse.LseekIn{InHeader: in, Offset: off, Whence: unix.SEEK_HOLE}, &fuse.LseekOut{}); rc != large {
+			t.Fatal(off, rc)
+		}
+	}
+	if n, err := f.s.Stat(in.NodeId); err != nil || n.Size != 0 {
+		t.Fatal(n, err)
+	}
+	f.Release(nil, &fuse.ReleaseIn{InHeader: in})
+	f.Forget(in.NodeId, 1)
+}

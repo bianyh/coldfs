@@ -118,8 +118,7 @@ func stopEvent(mp string, user *windows.SID) (windows.Handle, error) {
 	sa.Length = uint32(unsafe.Sizeof(sa))
 	h, err := windows.CreateEvent(&sa, 1, 0, stopID(mp, user))
 	if err != nil && h != 0 {
-		windows.CloseHandle(h)
-		return 0, err
+		return 0, errors.Join(err, windows.CloseHandle(h))
 	}
 	return h, err
 }
@@ -140,8 +139,7 @@ func Unmount(ctx context.Context, point string) error {
 	if err != nil {
 		return fmt.Errorf("no matching ColdFS volume on %s in this session: %w", mp, err)
 	}
-	err = windows.SetEvent(h)
-	windows.CloseHandle(h)
+	err = errors.Join(windows.SetEvent(h), windows.CloseHandle(h))
 	if err != nil {
 		return err
 	}
@@ -159,7 +157,9 @@ func Unmount(ctx context.Context, point string) error {
 			if err != nil {
 				return err
 			}
-			windows.CloseHandle(h)
+			if err = windows.CloseHandle(h); err != nil {
+				return err
+			}
 		}
 	}
 }

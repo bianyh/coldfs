@@ -117,6 +117,15 @@ class Recovery(unittest.TestCase):
     def test_recovery_refuses_damaged_allocation(self):
         self.check_damaged("UPDATE nodes SET allocated=0 WHERE ino<>1")
 
+    def test_recovery_refuses_hidden_entry(self):
+        self.check_damaged("UPDATE entries SET cookie=0")
+
+    def test_recovery_refuses_damaged_references(self):
+        self.check_damaged("UPDATE objects SET refs=refs+1")
+
+    def test_recovery_refuses_set_id_bits(self):
+        self.check_damaged("UPDATE nodes SET mode=mode|2048 WHERE ino<>1")
+
     def check_damaged(self, sql):
         (self.src / "bad").write_bytes(self.raw)
         run("init", self.db)

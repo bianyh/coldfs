@@ -82,7 +82,7 @@ func newEncoder(level int) (*zstd.Encoder, error) {
 
 func sourceID(st sourceInfo) string { return fmt.Sprintf("%d:%d", st.Dev, st.Ino) }
 func checkOwner(st sourceInfo) error {
-	if st.Uid != uint32(os.Geteuid()) || st.Mode&06000 != 0 {
+	if st.Uid != int64(os.Geteuid()) || st.Mode&06000 != 0 {
 		return errors.New("refusing foreign-owned or set-ID source")
 	}
 	return nil
@@ -92,10 +92,18 @@ func stamp(st sourceInfo) string {
 	return fmt.Sprintf("%s:%d:%d:%d:%d", sourceID(st), st.Mode, st.Size, st.Mtime, st.Ctime)
 }
 
+func (im *importer) closePackers(result *error) {
+	for _, p := range im.enc {
+		if err := p.enc.Close(); err != nil {
+			*result = errors.Join(*result, err)
+		}
+	}
+}
+
 // A partial import is never mountable. The source must remain quiescent.
 // Committed prefix lengths, source identity and ctime allow resumption even
 // in the middle of a large file; no source is renamed, followed or deleted.
-func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error {
+func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) (err error) {
 	if err := opt.Policy.Validate(); err != nil {
 		return err
 	}
@@ -164,11 +172,7 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 	if s.format == shiftedVersion {
 		im.hints = &sampler{}
 	}
-	defer func() {
-		for _, p := range im.enc {
-			p.enc.Close()
-		}
-	}()
+	defer im.closePackers(&err)
 	if err = im.run(ctx, f, st); err != nil {
 		return err
 	}
@@ -188,12 +192,14 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 // Group small files in bounded transactions. Checkpoints also persist the
 // verified prefix length during a multi-gigabyte import. Only the offline
 // importer may delay its commits, never the mounted write path.
-func (im *importer) run(ctx context.Context, f *os.File, st sourceInfo) error {
+func (im *importer) run(ctx context.Context, f *os.File, st sourceInfo) (err error) {
 	im.s.writer.Lock()
 	defer im.s.writer.Unlock()
 	defer func() {
 		if im.tx != nil {
-			im.tx.Rollback()
+			if e := im.tx.Rollback(); e != nil && !errors.Is(e, sql.ErrTxDone) {
+				err = errors.Join(err, e)
+			}
 		}
 	}()
 	if err := im.begin(); err != nil {
@@ -316,6 +322,9 @@ func (im *importer) entry(ctx context.Context, fd *os.File, parent uint64, name 
 			newID, err := r.LastInsertId()
 			if err != nil {
 				return err
+			}
+			if newID <= 1 {
+				return ErrCorrupt
 			}
 			id = uint64(newID)
 			if _, err = tx.Exec("INSERT INTO staging(ino,source,stamp) VALUES (?,?,?)", id, sourceID(st), stamp(st)); err != nil {

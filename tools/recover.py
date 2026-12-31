@@ -116,11 +116,23 @@ def extract_database(src, dest):
         require(not db.execute("PRAGMA foreign_key_check").fetchone(), "broken foreign keys")
         require(db.execute("SELECT 1 FROM nodes WHERE ino=1 AND mode&61440=16384 AND links=1").fetchone(),
                 "missing or invalid root")
+        require(not db.execute("""SELECT 1 FROM nodes WHERE ino<=0 OR mode NOT BETWEEN 0 AND 65535
+                OR (mode&3072)<>0 OR size NOT BETWEEN 0 AND 1152921504606846976 OR allocated>size
+                OR subdirs>4294967293 OR links>4294967295 OR hits<0 OR generation<0 LIMIT 1""").fetchone(),
+                "invalid inode metadata")
         require(not db.execute("""SELECT 1 FROM entries e JOIN nodes p ON p.ino=e.parent
-                WHERE p.mode&61440<>16384 OR e.child=1 LIMIT 1""").fetchone(), "invalid directory entry")
+                WHERE p.mode&61440<>16384 OR e.child=1 OR e.cookie<=0 LIMIT 1""").fetchone(),
+                "invalid directory entry")
         require(not db.execute("""SELECT 1 FROM nodes n WHERE
                 links<>(ino=1)+(SELECT count(*) FROM entries WHERE child=n.ino)
+                OR subdirs<>(SELECT count(*) FROM entries e JOIN nodes c ON e.child=c.ino
+                              WHERE e.parent=n.ino AND c.mode&61440=16384)
                 OR (mode&61440=16384 AND links>1) LIMIT 1""").fetchone(), "invalid link count")
+        require(not db.execute("""SELECT 1 FROM objects o WHERE id<=0 OR refs<=0 OR
+                refs<>(SELECT count(*) FROM blocks WHERE object=o.id) LIMIT 1""").fetchone(),
+                "invalid object reference count")
+        require(not db.execute("""SELECT 1 FROM blocks b JOIN nodes n ON b.ino=n.ino
+                WHERE n.mode&61440<>32768 LIMIT 1""").fetchone(), "block on a non-regular inode")
         require(not db.execute("""SELECT 1 FROM nodes n WHERE allocated<>coalesce(
                 (SELECT sum(length(payload)) FROM blocks JOIN objects ON object=id
                     WHERE blocks.ino=n.ino),0) LIMIT 1""").fetchone(), "invalid allocation count")
@@ -177,7 +189,8 @@ def extract_database(src, dest):
             # Linux attribute names, like directory entries, may contain
             # bytes that cannot be decoded as UTF-8.
             for name, value in db.execute("SELECT CAST(name AS BLOB),value FROM xattrs WHERE ino=?", (ino,)):
-                require(name.startswith(b"user.") and 5 < len(name) <= 255 and b"\0" not in name,
+                require(name.startswith(b"user.") and 5 < len(name) <= 255 and b"\0" not in name
+                        and len(value) <= 65536,
                         "invalid attribute")
                 os.setxattr(path, name, value, follow_symlinks=False)
             apply(path, mode, atime, mtime)

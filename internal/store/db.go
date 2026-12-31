@@ -172,9 +172,9 @@ func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
 	defer func() {
 		if err != nil {
 			if db != nil {
-				db.Close()
+				err = errors.Join(err, db.Close())
 			}
-			lock.Close()
+			err = errors.Join(err, lock.Close())
 		}
 	}()
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {

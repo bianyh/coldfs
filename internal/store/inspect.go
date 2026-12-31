@@ -184,9 +184,12 @@ func (s *Store) checkStructure(ctx context.Context, tx *sql.Tx) error {
 	}
 	for _, test := range []struct{ desc, query string }{
 		{"foreign key", "SELECT 1 FROM pragma_foreign_key_check LIMIT 1"},
+		{"inode bounds", `SELECT ino FROM nodes WHERE ino<=0 OR mode NOT BETWEEN 0 AND 65535
+   OR (mode&3072)<>0 OR size NOT BETWEEN 0 AND 1152921504606846976 OR allocated>size
+   OR subdirs>4294967293 OR links>4294967295 OR hits<0 OR generation<0 LIMIT 1`},
 		{"root", "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE ino=1 AND mode&61440=16384 AND links=1)"},
 		{"entry", `SELECT e.child FROM entries e JOIN nodes p ON p.ino=e.parent WHERE
-   p.mode&61440<>16384 OR e.child=1 OR instr(e.name,x'00') OR instr(e.name,x'2f') OR e.name IN (x'2e',x'2e2e') LIMIT 1`},
+   p.mode&61440<>16384 OR e.child=1 OR e.cookie<=0 OR instr(e.name,x'00') OR instr(e.name,x'2f') OR e.name IN (x'2e',x'2e2e') LIMIT 1`},
 		{"link count", `SELECT n.ino FROM nodes n WHERE
    links<>(ino=1)+(SELECT count(*) FROM entries e WHERE e.child=n.ino)
    OR ((mode&61440)=16384 AND links>1)
@@ -196,11 +199,12 @@ func (s *Store) checkStructure(ctx context.Context, tx *sql.Tx) error {
    VALUES(1) UNION SELECT child FROM entries e JOIN reachable r ON e.parent=r.id
    ) SELECT ino FROM nodes WHERE links>0 AND ino NOT IN reachable LIMIT 1`},
 		{"symlink", "SELECT ino FROM nodes WHERE target IS NOT NULL AND (length(target)<>size OR size=0 OR size>=4096 OR instr(target,x'00')) LIMIT 1"},
-		{"object references", "SELECT o.id FROM objects o WHERE refs<=0 OR refs<>(SELECT count(*) FROM blocks b WHERE b.object=o.id) LIMIT 1"},
+		{"object references", "SELECT o.id FROM objects o WHERE o.id<=0 OR refs<=0 OR refs<>(SELECT count(*) FROM blocks b WHERE b.object=o.id) LIMIT 1"},
 		{"block bounds", bounds},
 		{"allocation", `SELECT n.ino FROM nodes n WHERE allocated<>coalesce((SELECT sum(length(payload))
    FROM blocks b JOIN objects o ON b.object=o.id WHERE b.ino=n.ino),0) LIMIT 1`},
-		{"extended attribute", "SELECT ino FROM xattrs WHERE substr(name,1,5)<>'user.' OR instr(name,char(0)) OR length(value)>65536 LIMIT 1"},
+		{"extended attribute", `SELECT ino FROM xattrs WHERE substr(name,1,5)<>'user.' OR instr(name,char(0))
+   OR length(CAST(name AS BLOB)) NOT BETWEEN 6 AND 255 OR length(value)>65536 LIMIT 1`},
 	} {
 		var id int64
 		err := tx.QueryRowContext(ctx, test.query).Scan(&id)

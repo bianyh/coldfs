@@ -117,7 +117,9 @@ func Runtime(dir string) *Health {
 		return nil
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(time.Second))
+	if err = conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		return nil
+	}
 	var h Health
 	if json.NewDecoder(io.LimitReader(conn, 64<<10)).Decode(&h) != nil {
 		return nil
@@ -137,7 +139,7 @@ func (m *service) report(ctx context.Context) {
 		return
 	}
 	defer ln.Close()
-	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
 	for {
 		conn, e := ln.Accept()
@@ -148,9 +150,10 @@ func (m *service) report(ctx context.Context) {
 		h := m.health
 		m.Unlock()
 		h.CacheHits, h.CacheMisses, h.CacheBytes = m.s.CacheUsage()
-		conn.SetWriteDeadline(time.Now().Add(time.Second))
-		_ = json.NewEncoder(conn).Encode(h)
-		conn.Close()
+		if err = conn.SetWriteDeadline(time.Now().Add(time.Second)); err == nil {
+			_ = json.NewEncoder(conn).Encode(h)
+		}
+		_ = conn.Close()
 	}
 }
 

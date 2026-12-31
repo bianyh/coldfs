@@ -54,11 +54,10 @@ func lockStore(dir string, ro bool) (*os.File, error) {
 		err = windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
 	}
 	if err != nil {
-		windows.CloseHandle(h)
 		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return nil, ErrBusy
+			err = ErrBusy
 		}
-		return nil, err
+		return nil, errors.Join(err, windows.CloseHandle(h))
 	}
 	return os.NewFile(uintptr(h), name), nil
 }
@@ -72,16 +71,16 @@ func spaceAt(path string) (storageInfo, error) {
 	if err = windows.GetDiskFreeSpaceEx(p, &free, &total, &unused); err != nil {
 		return storageInfo{}, err
 	}
-	if total == 0 || free > total {
-		return storageInfo{}, syscall.EIO
-	}
-	return storageInfo{int64(free), int(100 * (total - free) / total)}, nil
+	return volumeSpace(total, free, 1)
 }
 
 func allocation(h windows.Handle) (int64, error) {
 	var info [3]int64 // FILE_STANDARD_INFO, AllocationSize at offset zero
 	if err := windows.GetFileInformationByHandleEx(h, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		return 0, fmt.Errorf("FileStandardInfo: %w", err)
+	}
+	if info[0] < 0 {
+		return 0, syscall.EIO
 	}
 	return info[0], nil
 }
@@ -181,8 +180,7 @@ func openSource(parent *os.File, name string, directory bool) (*os.File, error) 
 		}
 	}
 	if err != nil {
-		windows.CloseHandle(h)
-		return nil, err
+		return nil, errors.Join(err, windows.CloseHandle(h))
 	}
 	return os.NewFile(uintptr(h), path), nil
 }
@@ -225,6 +223,9 @@ func statHandle(h windows.Handle, out *sourceInfo) error {
 		mode = syscall.S_IFDIR | 0700
 		size = 0
 	} else {
+		if size < 0 || size > MaxSize {
+			return syscall.EFBIG
+		}
 		if attr&windows.FILE_ATTRIBUTE_READONLY != 0 {
 			mode &^= 0200
 		}
@@ -240,9 +241,9 @@ func statHandle(h windows.Handle, out *sourceInfo) error {
 	if err := windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))); err != nil {
 		return fmt.Errorf("FileBasicInfo: %w", err)
 	}
-	change := windows.Filetime{LowDateTime: uint32(basic[3]), HighDateTime: uint32(basic[3] >> 32)}
+	change := windows.Filetime{LowDateTime: uint32(basic[3] & 0xffffffff), HighDateTime: uint32(basic[3] >> 32)}
 	*out = sourceInfo{Dev: uint64(info.VolumeSerialNumber), Ino: uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow),
-		Nlink: uint64(info.NumberOfLinks), Uid: uint32(os.Geteuid()), Mode: mode, Size: size, Blocks: allocated / 512,
+		Nlink: uint64(info.NumberOfLinks), Uid: int64(os.Geteuid()), Mode: mode, Size: size, Blocks: allocated / 512,
 		Atime: info.LastAccessTime.Nanoseconds(), Mtime: info.LastWriteTime.Nanoseconds(), Ctime: change.Nanoseconds()}
 	return nil
 }
@@ -253,8 +254,9 @@ func hostXattrs(f *os.File) (map[string][]byte, error) {
 	// FILE_STREAM_INFO with space for the unnamed stream. A longer buffer
 	// or multiple entries would imply at least one unsupported named stream.
 	var storage [128]uint64
-	data := unsafe.Slice((*byte)(unsafe.Pointer(&storage)), int(unsafe.Sizeof(storage)))
-	err := windows.GetFileInformationByHandleEx(windows.Handle(f.Fd()), windows.FileStreamInfo, &data[0], uint32(len(data)))
+	const capacity = int(unsafe.Sizeof(storage))
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&storage)), capacity)
+	err := windows.GetFileInformationByHandleEx(windows.Handle(f.Fd()), windows.FileStreamInfo, &data[0], uint32(capacity))
 	if errors.Is(err, windows.ERROR_HANDLE_EOF) {
 		return nil, nil
 	}
@@ -268,7 +270,7 @@ func hostXattrs(f *os.File) (map[string][]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	if n > uint32(len(data))-24 || n%2 != 0 {
+	if n > uint32(capacity)-24 || n%2 != 0 {
 		return nil, errors.New("invalid NTFS stream name")
 	}
 	text := make([]uint16, n/2)

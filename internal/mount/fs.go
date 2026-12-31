@@ -6,6 +6,7 @@ package mount
 
 import (
 	"log"
+	"math"
 	"os"
 	"syscall"
 	"time"
@@ -23,7 +24,13 @@ type FS struct {
 }
 
 func New(s *store.Store, ro bool) *FS {
-	return &FS{RawFileSystem: fuse.NewDefaultRawFileSystem(), s: s, readonly: ro, owner: fuse.Owner{Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid())}}
+	return &FS{RawFileSystem: fuse.NewDefaultRawFileSystem(), s: s, readonly: ro, owner: fuse.Owner{Uid: ownerID(os.Geteuid()), Gid: ownerID(os.Getegid())}}
+}
+func ownerID(v int) uint32 {
+	if v < 0 || int64(v) > math.MaxUint32 {
+		return math.MaxUint32 // reserved uid/gid, never substitute root
+	}
+	return uint32(v)
 }
 func (f *FS) String() string { return "coldfs" }
 func status(err error) fuse.Status {
@@ -31,13 +38,17 @@ func status(err error) fuse.Status {
 	if e == syscall.ENODATA {
 		return fuse.ENOATTR
 	}
+	if e > math.MaxInt32 {
+		return fuse.EIO
+	}
 	if e == syscall.EIO {
 		log.Printf("I/O failure: %v", err)
 	}
 	return fuse.Status(e)
 }
 func (f *FS) attr(n store.Node) fuse.Attr {
-	a := fuse.Attr{Ino: n.ID, Size: uint64(n.Size), Blocks: uint64((n.Allocated + 511) / 512), Mode: n.Mode, Nlink: n.Nlink(), Owner: f.owner, Blksize: 4096}
+	// scanNode has already rejected negative sizes and allocations.
+	a := fuse.Attr{Ino: n.ID, Size: uint64(max(n.Size, 0)), Blocks: (uint64(max(n.Allocated, 0)) + 511) / 512, Mode: n.Mode, Nlink: n.Nlink(), Owner: f.owner, Blksize: 4096}
 	at, mt, ct := time.Unix(0, n.Atime), time.Unix(0, n.Mtime), time.Unix(0, n.Ctime)
 	a.SetTimes(&at, &mt, &ct)
 	return a
@@ -186,7 +197,9 @@ func (f *FS) Open(_ <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.St
 	}
 	if in.Flags&unix.O_TRUNC != 0 {
 		if _, err := f.s.Setattr(in.NodeId, store.Changes{Size: new(int64)}); err != nil {
-			f.s.Drop(in.NodeId, true, 0)
+			if dropErr := f.s.Drop(in.NodeId, true, 0); dropErr != nil {
+				log.Printf("failed open, release inode %d: %v", in.NodeId, dropErr)
+			}
 			return status(err)
 		}
 	}
@@ -200,6 +213,9 @@ func (f *FS) Open(_ <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.St
 	return fuse.OK
 }
 func (f *FS) Read(_ <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
+	if in.Offset > store.MaxSize {
+		return nil, fuse.Status(syscall.EFBIG)
+	}
 	n, err := f.s.Read(in.NodeId, buf, int64(in.Offset))
 	if err != nil {
 		return nil, status(err)
@@ -213,12 +229,19 @@ func (f *FS) Write(_ <-chan struct{}, in *fuse.WriteIn, data []byte) (uint32, fu
 	if f.readonly {
 		return 0, fuse.EROFS
 	}
+	size := int64(len(data))
+	if in.Offset > store.MaxSize || size > math.MaxUint32 {
+		return 0, fuse.Status(syscall.EFBIG)
+	}
 	if err := f.s.Write(in.NodeId, data, int64(in.Offset)); err != nil {
 		return 0, status(err)
 	}
-	return uint32(len(data)), fuse.OK
+	return uint32(size), fuse.OK
 }
 func (f *FS) Lseek(_ <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekOut) fuse.Status {
+	if in.Offset > store.MaxSize {
+		return fuse.Status(syscall.EFBIG)
+	}
 	var whence uint32
 	switch in.Whence {
 	case unix.SEEK_DATA:
@@ -229,8 +252,14 @@ func (f *FS) Lseek(_ <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekOut) fuse
 		return fuse.EINVAL
 	}
 	pos, err := f.s.Seek(in.NodeId, int64(in.Offset), whence)
+	if err != nil {
+		return status(err)
+	}
+	if pos < 0 || pos > store.MaxSize {
+		return fuse.EIO
+	}
 	out.Offset = uint64(pos)
-	return status(err)
+	return fuse.OK
 }
 func (f *FS) Release(_ <-chan struct{}, in *fuse.ReleaseIn) {
 	if err := f.s.Drop(in.NodeId, true, 0); err != nil {
@@ -289,7 +318,11 @@ func attrResult(data, dest []byte, err error) (uint32, fuse.Status) {
 	if err != nil {
 		return 0, status(err)
 	}
-	n := uint32(len(data))
+	size := int64(len(data))
+	if size > math.MaxUint32 {
+		return 0, fuse.Status(syscall.E2BIG)
+	}
+	n := uint32(size)
 	if len(dest) == 0 {
 		return n, fuse.OK
 	}
