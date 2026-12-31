@@ -113,25 +113,32 @@ func (s *Store) Stats() (st Stats, err error) {
 	if err != nil {
 		return
 	}
+	st.Allocated, err = s.storeAllocation()
+	st.CacheHits, st.CacheMisses, st.CacheBytes = s.CacheUsage()
+	return
+}
+
+// Measure the database and any sidecars without aggregating the namespace.
+func (s *Store) storeAllocation() (int64, error) {
+	var total int64
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		fi, e := os.Lstat(filepath.Join(s.Dir, dbName+suffix))
 		if e != nil {
 			if suffix != "" && os.IsNotExist(e) {
 				continue
 			}
-			return st, e
+			return 0, e
 		}
 		used, e := allocatedBytes(filepath.Join(s.Dir, dbName+suffix), fi)
 		if e != nil {
 			if suffix != "" && errors.Is(e, os.ErrNotExist) {
 				continue
 			}
-			return st, e
+			return 0, e
 		}
-		st.Allocated += used
+		total += used
 	}
-	st.CacheHits, st.CacheMisses, st.CacheBytes = s.CacheUsage()
-	return
+	return total, nil
 }
 
 type CheckResult struct {

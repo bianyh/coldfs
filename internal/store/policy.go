@@ -147,6 +147,7 @@ type selection struct {
 	now     int64
 	util    int
 	restore uint64
+	preview bool
 }
 
 func (s *Store) batch(after, stop int64, restore uint64) ([]plan, error) {
@@ -182,8 +183,8 @@ func (s *Store) desired(q query, x plan, sel selection) (int, error) {
 		return 0, nil
 	}
 	p := sel.p
-	rows, err := q.Query(`SELECT n.ino,n.size,n.last_use,n.mtime,n.hits,e.name
- FROM nodes n JOIN entries e ON e.child=n.ino WHERE n.ino IN
+	rows, err := q.Query(`SELECT n.ino,n.size,n.last_use,n.mtime,n.hits,coalesce(e.name,'')
+ FROM nodes n LEFT JOIN entries e ON e.child=n.ino WHERE n.ino IN
  (SELECT DISTINCT ino FROM blocks WHERE object=?)`, x.id)
 	if err != nil {
 		return -1, err
@@ -199,6 +200,9 @@ func (s *Store) desired(q query, x plan, sel selection) (int, error) {
 		if s.refs[n.ID].opens != 0 || s.pending[n.ID].when != 0 {
 			return -1, nil
 		}
+		if name == "" {
+			continue
+		} // closed orphan waiting for the collector
 		for _, pat := range p.Exclude {
 			if match, _ := path.Match(pat, name); match {
 				return -1, nil
@@ -256,6 +260,12 @@ func (s *Store) convert(x plan, sel selection, enc map[int]*zstd.Encoder) (delta
 				return
 			}
 		}
+	}
+	if sel.preview {
+		if !low {
+			delta = len(o.data) - len(payload)
+		}
+		return
 	}
 	// Serializing only the final commit keeps encoding and verification off
 	// the foreground request path.

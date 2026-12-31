@@ -27,6 +27,7 @@ Usage: coldfs COMMAND [options] [paths]
   mount STORE VIEW           serve through an empty directory or unused Windows drive
   manage SOURCE STORE VIEW   init, compress-on-import, then mount
   scan STORE                 apply the age and access policy offline
+  reclaim STORE              meet a payload savings or free-space goal, coldest first
   restore STORE FILE         promote the file's blocks to raw (--all for all files)
   status STORE               disk usage, sharing and live mount statistics
   gc STORE                   reclaim unlinked inodes offline
@@ -44,6 +45,7 @@ Only status is available on a mounted store. Detach with coldfs unmount VIEW.
 `
 
 type options struct {
+	saveMiB, freeMiB                                          int64
 	cfg                                                       string
 	days                                                      float64
 	level, min, interval                                      int
@@ -54,7 +56,7 @@ type options struct {
 
 func setup(f *flag.FlagSet, cmd string, o *options) {
 	switch cmd {
-	case "scan", "mount", "manage", "import", "restore", "plan":
+	case "reclaim", "scan", "mount", "manage", "import", "restore", "plan":
 		f.StringVar(&o.cfg, "config", "", "read a JSON policy")
 		if cmd != "restore" {
 			f.Float64Var(&o.days, "days", -1, "override tiers with one threshold in days")
@@ -72,11 +74,19 @@ func setup(f *flag.FlagSet, cmd string, o *options) {
 		f.BoolVar(&o.m.NoScan, "no-scan", false, "disable periodic maintenance")
 		f.BoolVar(&o.m.Debug, "debug", false, "log FUSE requests (can reveal filenames)")
 		f.IntVar(&o.interval, "interval", 0, "seconds between maintenance passes")
-	case "scan", "restore":
+	case "reclaim", "scan", "restore":
+		if cmd == "reclaim" {
+			f.Int64Var(&o.saveMiB, "save-mib", 0, "stop after this much verified payload reduction in MiB")
+			f.Int64Var(&o.freeMiB, "free-mib", 0, "stop at this much available volume space in MiB (requires actual changes)")
+		}
 		if cmd == "restore" {
 			f.BoolVar(&o.all, "all", false, "expand all compressed blocks")
 		}
-		f.BoolVar(&o.dry, "dry-run", false, "report candidates without modifying storage")
+		if cmd == "reclaim" {
+			f.BoolVar(&o.dry, "dry-run", false, "trial-encode and verify, without changing any objects (use --save-mib)")
+		} else {
+			f.BoolVar(&o.dry, "dry-run", false, "report candidates without modifying storage")
+		}
 		f.BoolVar(&o.verbose, "verbose", false, "show candidates on stderr")
 		f.BoolVar(&o.json, "json", false, "machine-readable output")
 	case "status":
@@ -161,7 +171,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 	if cmd == "--version" {
 		cmd = "version"
 	}
-	need, ok := map[string]int{"version": 0, "unmount": 1, "doctor": 0, "policy": 0, "init": 1, "plan": 1, "verify": 2, "import": 2, "mount": 2, "manage": 3, "scan": 1, "restore": 2, "status": 1, "check": 1, "gc": 1, "backup": 2, "export": 2, "cat": 2, "ls": 1}[cmd]
+	need, ok := map[string]int{"version": 0, "unmount": 1, "doctor": 0, "policy": 0, "init": 1, "plan": 1, "verify": 2, "import": 2, "mount": 2, "manage": 3, "scan": 1, "reclaim": 1, "restore": 2, "status": 1, "check": 1, "gc": 1, "backup": 2, "export": 2, "cat": 2, "ls": 1}[cmd]
 	if !ok {
 		return fmt.Errorf("unknown command %q (see coldfs --help)", cmd)
 	}
@@ -200,6 +210,16 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		return err
 	}
 	o.m.Policy = p
+	var reclaim store.ReclaimOptions
+	if cmd == "reclaim" {
+		if o.saveMiB < 0 || o.freeMiB < 0 || o.saveMiB > store.MaxSize>>20 || o.freeMiB > store.MaxSize>>20 {
+			return errors.New("invalid reclaim goal in MiB")
+		}
+		reclaim = store.ReclaimOptions{SaveBytes: o.saveMiB << 20, FreeBytes: o.freeMiB << 20, DryRun: o.dry}
+		if e := reclaim.Validate(); e != nil {
+			return e
+		}
+	}
 	enc := json.NewEncoder(out)
 	switch cmd {
 	case "version":
@@ -327,6 +347,22 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		return s.Backup(ctx, paths[1])
 	case "export":
 		return s.Export(ctx, paths[1])
+	case "reclaim":
+		if o.verbose {
+			reclaim.Progress = progress(stderr)
+		}
+		r, e := s.Reclaim(ctx, p, reclaim)
+		if o.json {
+			return errors.Join(e, enc.Encode(r))
+		}
+		_, err = fmt.Fprintf(out, "Goal %s %s, reached=%t, shortfall %s, dry_run=%t\n", r.Goal, human(r.Target), r.Reached, human(r.Shortfall), r.DryRun)
+		if err == nil {
+			_, err = fmt.Fprintf(out, "Objects examined %d, skipped %d, low gain %d, raced %d, selected %d, committed %d\n", r.Examined, r.Skipped, r.LowGain, r.Raced, r.Selected, r.Committed)
+		}
+		if err == nil {
+			_, err = fmt.Fprintf(out, "Verified payload reduction %s, committed %s\nStore allocation %s -> %s, available space %s -> %s\n", human(r.Verified), human(r.Saved), human(r.AllocatedBefore), human(r.AllocatedAfter), human(r.FreeBefore), human(r.FreeAfter))
+		}
+		return errors.Join(e, err)
 	case "scan", "restore":
 		opt := store.ScanOptions{DryRun: o.dry}
 		if cmd == "restore" {
@@ -343,9 +379,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 			}
 		}
 		if o.verbose {
-			opt.Progress = func(v store.Progress) {
-				fmt.Fprintf(stderr, "object %d (%d bytes) level %d -> %d\n", v.Object, v.Bytes, v.From, v.To)
-			}
+			opt.Progress = progress(stderr)
 		}
 		r, e := s.Scan(ctx, p, opt)
 		if o.json {
@@ -356,6 +390,12 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		return errors.Join(e, err)
 	}
 	return err
+}
+
+func progress(w io.Writer) func(store.Progress) {
+	return func(v store.Progress) {
+		fmt.Fprintf(w, "object %d (%d bytes) level %d -> %d\n", v.Object, v.Bytes, v.From, v.To)
+	}
 }
 
 func inventory(out io.Writer, r store.Inventory, problem error, jsonMode, verify bool) error {

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -125,4 +126,41 @@ func TestPercent(t *testing.T) {
 			t.Errorf("percent(%d,%d) = %q, want %q", c.n, c.d, got, c.want)
 		}
 	}
+}
+
+func TestReclaimGoals(t *testing.T) {
+	dir := t.TempDir()
+	db, src := filepath.Join(dir, "db"), filepath.Join(dir, "source")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var original []byte
+	for i := range 17 {
+		original = append(original, bytes.Repeat([]byte{byte(i + 1)}, store.BlockSize)...)
+	}
+	if err := os.WriteFile(filepath.Join(src, "data"), original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, "init", db)
+	run(t, "import", db, src)
+	for _, flags := range [][]string{{}, {"--save-mib=-1"}, {"--save-mib=1", "--free-mib=2"}, {"--free-mib=1", "--dry-run"}, {"--save-mib=8796093022209"}} {
+		refused(t, append([]string{"reclaim", db}, flags...)...)
+	}
+	goal := []string{"reclaim", db, "--save-mib=1", "--days=0", "--json", "--verbose"}
+	var preview, applied store.ReclaimReport
+	if err := json.Unmarshal(run(t, append(goal, "--dry-run")...), &preview); err != nil || !preview.DryRun || !preview.Reached || preview.Committed > 0 || preview.Verified < 1<<20 {
+		t.Fatal(err, preview)
+	}
+	if err := json.Unmarshal(run(t, goal...), &applied); err != nil || applied.DryRun || !applied.Reached || applied.Saved != preview.Verified || applied.Committed != preview.Selected {
+		t.Fatal(err, applied)
+	}
+	if !bytes.Contains(run(t, "reclaim", db, "--free-mib=1"), []byte("reached=true")) {
+		t.Fatal("free-space target not reported")
+	}
+	var out bytes.Buffer
+	err := Run(t.Context(), []string{"reclaim", db, "--days=0", "--save-mib=9", "--json"}, &out, &out, "test")
+	if !errors.Is(err, store.ErrUnmet) || !json.Valid(out.Bytes()) {
+		t.Fatal(err, out.String())
+	}
+	run(t, "verify", db, src)
 }
