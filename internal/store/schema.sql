@@ -90,3 +90,30 @@ CREATE TABLE staging (
   stamp TEXT NOT NULL,
   complete INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+
+-- Keep routine status polling off the object B-tree. The counters are
+-- derived (check recomputes them) and change in the same commit as each
+-- payload. Older v2 stores without this optimization use an aggregate query.
+CREATE TABLE totals (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  objects INTEGER NOT NULL, refs INTEGER NOT NULL,
+  compressed INTEGER NOT NULL, logical INTEGER NOT NULL,
+  raw INTEGER NOT NULL, stored INTEGER NOT NULL
+) STRICT;
+INSERT INTO totals VALUES (1,0,0,0,0,0,0);
+CREATE TRIGGER count_insert AFTER INSERT ON objects BEGIN
+  UPDATE totals SET objects=objects+1, refs=refs+new.refs,
+    compressed=compressed+(new.codec>0), logical=logical+new.refs*new.raw_size,
+    raw=raw+new.raw_size, stored=stored+length(new.payload);
+END;
+CREATE TRIGGER count_delete AFTER DELETE ON objects BEGIN
+  UPDATE totals SET objects=objects-1, refs=refs-old.refs,
+    compressed=compressed-(old.codec>0), logical=logical-old.refs*old.raw_size,
+    raw=raw-old.raw_size, stored=stored-length(old.payload);
+END;
+CREATE TRIGGER count_update AFTER UPDATE OF refs,payload,codec ON objects BEGIN
+  UPDATE totals SET refs=refs+new.refs-old.refs,
+    compressed=compressed+(new.codec>0)-(old.codec>0),
+    logical=logical+(new.refs-old.refs)*new.raw_size,
+    stored=stored+length(new.payload)-length(old.payload);
+END;

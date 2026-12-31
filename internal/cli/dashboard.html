@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>ColdFS · Storage report</title>
+<style>
+:root{--ink:#142d3d;--muted:#4a6472;--soft:#f0f5f6;--paper:#fff;--rule:#d8e4e6;--accent:#00695f}
+*{box-sizing:border-box}
+body{background:var(--soft);color:var(--ink);font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:0 auto;padding:4vw;max-width:1120px}
+header,footer,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+header{padding-bottom:1.5rem}header strong{font-size:1.45rem;letter-spacing:-.05em}
+header span{border:1px solid var(--rule);background:var(--paper);border-radius:2rem;padding:.25rem .85rem}
+h1,h2,p{margin:0}h1{font-size:clamp(1.8rem,5vw,3.25rem);letter-spacing:-.05em;line-height:1.15}
+h2{font-size:1.05rem;margin-bottom:1rem}
+small,footer{color:var(--muted);font-size:.88rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:1rem}
+section{background:var(--paper);border:1px solid var(--rule);border-radius:18px;padding:clamp(1rem,3vw,1.75rem)}
+.hero{color:#f8fcfc;background:#10394a;border:none;margin-bottom:1rem}
+.hero small{color:#bed8e0}.hero h1{margin:.25em 0}.hero b{color:#85e4c8;font-size:clamp(1.2rem,3vw,1.75rem)}
+dl{margin:0}dt,dd{padding:.62rem 0;border-bottom:1px solid var(--rule);margin:0}
+dt{float:left;clear:left;color:var(--muted);border:none}dd{text-align:right;font-weight:600}dd:last-child{border:none}
+progress{width:100%;height:.85rem;accent-color:var(--accent);margin:.2rem 0 .8rem;display:block}
+.band{margin:.2rem 0}.band b{min-width:7rem}footer{margin-top:1.2rem}
+.alert{color:#8f3100;background:#fff0de;padding:1rem;border-radius:10px;margin-bottom:1rem;overflow-wrap:anywhere}
+@media(prefers-color-scheme:dark){:root{--ink:#edf7fa;--soft:#0b1822;--paper:#122636;--muted:#a6bfcb;--rule:#294251;--accent:#63d5b7}}
+@media print{body{padding:0}.hero,.hero b,.hero small{background:white;color:#111}}
+</style>
+</head>
+<body>
+<header><strong>ColdFS</strong><small>Storage report · {{.Generated}}</small><span>{{.Mode}}</span></header>
+{{if .Importing}}<p class="alert">This import is incomplete. Do not retire the source.</p>{{end}}
+{{if .Live}}{{if .Live.Error}}<p class="alert">{{.Live.Error}}</p>{{end}}{{end}}
+<main>
+<section class="hero row">
+<div><small>Physical allocation</small><h1>{{bytes .Allocated}}</h1><small>Including database and journals</small></div>
+<div><small>Logical size</small><br><b>{{bytes .Logical}}</b><br><small>{{.Files}} files · {{.Directories}} directories · {{.Symlinks}} links</small></div>
+</section>
+<div class="grid">
+<section>
+<h2>Block storage</h2>
+<div class="row"><span>Compressed blocks</span><b>{{percent .Compressed .Objects}}</b></div>
+<progress aria-label="Compressed blocks" value="{{.Compressed}}" max="{{if .Objects}}{{.Objects}}{{else}}1{{end}}"></progress>
+<dl>
+<dt>Unique payloads</dt><dd>{{bytes .Stored}}</dd>
+<dt>Deduplication saved</dt><dd>{{bytes .DedupSaved}}</dd>
+<dt>Compression saved</dt><dd>{{bytes .CompressionSaved}}</dd>
+<dt>References</dt><dd>{{.Blocks}}</dd>
+<dt>Unique blocks</dt><dd>{{.Objects}}</dd>
+</dl>
+</section>
+<section>
+<h2>Time since last use</h2>
+{{range .Age}}
+<div class="row band"><b>{{.Label}}</b><small>{{.Files}} files</small><span>{{bytes .Bytes}}</span></div>
+<progress aria-label="{{.Label}}" value="{{.Bytes}}" max="{{if $.Logical}}{{$.Logical}}{{else}}1{{end}}"></progress>
+{{end}}
+<small>Logical bytes by age. The active policy can change compression thresholds.</small>
+</section>
+{{if .Live}}
+<section>
+<h2>Live mount</h2>
+<dl><dt>Read cache</dt><dd>{{bytes .CacheBytes}}</dd>
+<dt>Cache hits / misses</dt><dd>{{.CacheHits}} / {{.CacheMisses}}</dd>
+<dt>Unlinked inodes</dt><dd>{{.Orphans}}</dd></dl>
+</section>
+<section>
+<h2>Last maintenance pass</h2>
+{{if .Live.LastScan.IsZero}}<p>No completed scan in this session.</p>{{else}}
+<dl><dt>Examined</dt><dd>{{.Live.Report.Examined}}</dd>
+<dt>Compressed</dt><dd>{{.Live.Report.Compressed}}</dd>
+<dt>Promoted</dt><dd>{{.Live.Report.Promoted}}</dd></dl>
+{{end}}
+</section>
+{{end}}
+</div>
+</main>
+<footer>Snapshot · Each hard-linked inode counts once. Payload savings exclude sparse regions and filesystem overhead.</footer>
+</body>
+</html>

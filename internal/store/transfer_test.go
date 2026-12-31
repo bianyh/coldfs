@@ -134,3 +134,51 @@ func TestNoSourceEscapeOrPartialExport(t *testing.T) {
 		t.Fatal("published damaged export")
 	}
 }
+
+func TestPlanAndVerify(t *testing.T) {
+	s := fresh(t)
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	data := bytes.Repeat([]byte("1234"), 123456)
+	must(t, os.WriteFile(a, data, 0600))
+	must(t, os.Link(a, b))
+	must(t, os.WriteFile(filepath.Join(root, "copy"), data, 0600))
+	must(t, os.Symlink("a", filepath.Join(root, "symlink")))
+	before, err := os.Stat(a)
+	must(t, err)
+	p := immediate()
+	r, err := Plan(t.Context(), root, p, true)
+	must(t, err)
+	if r.Hardlinks != 1 || r.Files != 2 || r.Eligible != 2*int64(len(data)) || r.Payload >= int64(len(data)) {
+		t.Fatal(r)
+	}
+	after, err := os.Stat(a)
+	must(t, err)
+	if before.Sys().(*syscall.Stat_t).Atim != after.Sys().(*syscall.Stat_t).Atim {
+		t.Fatal("plan changed source atime")
+	}
+	must(t, s.Import(t.Context(), root, ImportOptions{Policy: p, Compress: true}))
+	got, err := s.Stats()
+	must(t, err)
+	if got.Stored != r.Payload {
+		t.Fatal("wrong estimate", r, got)
+	}
+	_, err = s.Compare(t.Context(), root)
+	must(t, err)
+	data[3] = 'Z'
+	must(t, os.WriteFile(a, data, 0600))
+	must(t, os.Chtimes(a, before.ModTime(), before.ModTime()))
+	r, err = s.Compare(t.Context(), root)
+	if err == nil || r.Problems == 0 {
+		t.Fatal("undetected mutation", r)
+	}
+}
+
+func TestPlanRejectsSpecial(t *testing.T) {
+	dir := t.TempDir()
+	must(t, unix.Mkfifo(filepath.Join(dir, "pipe"), 0600))
+	r, err := Plan(t.Context(), dir, DefaultPolicy(), false)
+	if err == nil || r.Problems != 1 {
+		t.Fatal(r, err)
+	}
+}

@@ -1,4 +1,5 @@
 {
+  "pause_under_load": true,
   "tiers": [
     {
       "days": 7,

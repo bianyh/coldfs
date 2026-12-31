@@ -55,7 +55,11 @@ def mounted(store, view, *flags):
         yield proc
     finally:
         if is_mounted(view):
-            subprocess.run(["fusermount3", "-u", view], check=True, timeout=15)
+            try:
+                cli("unmount", view)
+            except subprocess.CalledProcessError:
+                subprocess.run(["fusermount3", "-u", view], check=True, timeout=15)
+                raise
         if proc.wait(timeout=20) not in (0, -signal.SIGKILL):
             raise AssertionError(proc.returncode)
 
@@ -171,8 +175,10 @@ def run(base):
     (source / "data").write_bytes(original)
     (source / "link").symlink_to("data")
     os.link(source / "data", source / "hard")
+    cli("plan", source, "--estimate", "--days", "0")
     cli("init", store)
     cli("import", store, source)
+    cli("verify", store, source)
     opts = ["--days", "0", "--min-kib", "0"]
     print("Checking background maintenance", flush=True)
     with mounted(store, view, *opts, "--interval", "1") as proc:
@@ -189,7 +195,13 @@ def run(base):
         exercise(view, original)
 
     print("Checking read-only remount", flush=True)
-    with mounted(store, view, "--read-only"):
+    with mounted(store, view, "--read-only", "--noexec"):
+        try:
+            subprocess.run([view / "python", "-V"], check=True)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("--noexec not enforced")
         assert (view / "renamed").read_bytes() == b"replacement"
         try:
             (view / "renamed").write_bytes(b"wrong")

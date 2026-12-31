@@ -41,14 +41,16 @@ func View(dir, point string) (string, error) {
 }
 
 type Health struct {
-	PID                    int              `json:"pid"`
-	ReadOnly               bool             `json:"read_only"`
-	Running                bool             `json:"scan_running"`
-	LastScan               time.Time        `json:"last_scan"`
-	Report                 store.ScanReport `json:"last_report"`
-	Error                  string           `json:"last_error,omitempty"`
-	CacheHits, CacheMisses uint64
-	CacheBytes             int64
+	Paused      bool             `json:"paused_for_load"`
+	PID         int              `json:"pid"`
+	ReadOnly    bool             `json:"read_only"`
+	Running     bool             `json:"scan_running"`
+	LastScan    time.Time        `json:"last_scan"`
+	Report      store.ScanReport `json:"last_report"`
+	Error       string           `json:"last_error,omitempty"`
+	CacheHits   uint64           `json:"cache_hits"`
+	CacheMisses uint64           `json:"cache_misses"`
+	CacheBytes  int64            `json:"cache_bytes"`
 }
 type service struct {
 	sync.Mutex
@@ -58,7 +60,7 @@ type service struct {
 }
 
 func (m *service) maintenance(ctx context.Context) {
-	// With a locked goroutine the thread-local nice and I/O class do not
+	// With a locked goroutine the thread-local nice value does not
 	// leak to FUSE callbacks. Go discards the thread on goroutine exit.
 	runtime.LockOSThread()
 	_ = unix.Setpriority(unix.PRIO_PROCESS, unix.Gettid(), 10)
@@ -69,9 +71,10 @@ func (m *service) maintenance(ctx context.Context) {
 		m.Lock()
 		m.health.Running = true
 		m.Unlock()
-		r, err := m.s.Scan(ctx, m.policy, store.ScanOptions{})
+		r, err := m.s.Scan(ctx, m.policy, store.ScanOptions{Background: true, Paused: func(v bool) { m.Lock(); m.health.Paused = v; m.Unlock() }})
 		m.Lock()
 		m.health.Running = false
+		m.health.Paused = false
 		m.health.LastScan = time.Now().UTC()
 		m.health.Report = r
 		m.health.Error = ""

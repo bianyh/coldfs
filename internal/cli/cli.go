@@ -21,8 +21,11 @@ import (
 const help = `ColdFS — single-owner Linux cold storage
 Usage: coldfs COMMAND [options] [paths]
 
+  plan SOURCE                check eligibility, compatibility and size before import
+  verify STORE SOURCE        compare stored bytes, links and metadata to the source
   init STORE                 create a new private store
   import STORE SOURCE        copy a quiescent directory into a fresh store
+  unmount VIEW               detach a ColdFS view owned by this user
   mount STORE VIEW           serve through an empty directory (foreground)
   manage SOURCE STORE VIEW   init, compress-on-import, then mount
   scan STORE                 apply the age and access policy offline
@@ -42,17 +45,17 @@ Only status is available on a mounted store. Unmount with fusermount3 -u VIEW.
 `
 
 type options struct {
-	cfg                                             string
-	days                                            float64
-	level, min, interval                            int
-	compress, resume, dry, json, verbose, all, html bool
-	watch                                           int
-	m                                               mount.Options
+	cfg                                                       string
+	days                                                      float64
+	level, min, interval                                      int
+	compress, resume, dry, json, verbose, all, html, estimate bool
+	watch                                                     int
+	m                                                         mount.Options
 }
 
 func setup(f *flag.FlagSet, cmd string, o *options) {
 	switch cmd {
-	case "scan", "mount", "manage", "import", "restore":
+	case "scan", "mount", "manage", "import", "restore", "plan":
 		f.StringVar(&o.cfg, "config", "", "read a JSON policy")
 		if cmd != "restore" {
 			f.Float64Var(&o.days, "days", -1, "override tiers with one threshold in days")
@@ -81,7 +84,10 @@ func setup(f *flag.FlagSet, cmd string, o *options) {
 		f.BoolVar(&o.json, "json", false, "machine-readable output")
 		f.BoolVar(&o.html, "html", false, "print a standalone HTML dashboard")
 		f.IntVar(&o.watch, "watch", 0, "refresh every N seconds")
-	case "check":
+	case "check", "plan", "verify":
+		if cmd == "plan" {
+			f.BoolVar(&o.estimate, "estimate", false, "read file contents to model compressed payload sizes")
+		}
 		f.BoolVar(&o.json, "json", false, "machine-readable output")
 	}
 }
@@ -156,7 +162,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 	if cmd == "--version" {
 		cmd = "version"
 	}
-	need, ok := map[string]int{"version": 0, "doctor": 0, "policy": 0, "init": 1, "import": 2, "mount": 2, "manage": 3, "scan": 1, "restore": 2, "status": 1, "check": 1, "backup": 2, "export": 2, "cat": 2, "ls": 1}[cmd]
+	need, ok := map[string]int{"version": 0, "unmount": 1, "doctor": 0, "policy": 0, "init": 1, "plan": 1, "verify": 2, "import": 2, "mount": 2, "manage": 3, "scan": 1, "restore": 2, "status": 1, "check": 1, "backup": 2, "export": 2, "cat": 2, "ls": 1}[cmd]
 	if !ok {
 		return fmt.Errorf("unknown command %q (see coldfs --help)", cmd)
 	}
@@ -205,6 +211,17 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		return enc.Encode(p)
 	case "doctor":
 		return doctor(out)
+	case "unmount":
+		mp, e := guard.MountedView(paths[0])
+		if e != nil {
+			return e
+		}
+		helper := exec.CommandContext(ctx, "fusermount3", "-u", mp)
+		helper.Stderr = stderr
+		return helper.Run()
+	case "plan":
+		r, e := store.Plan(ctx, paths[0], p, o.estimate)
+		return inventory(out, r, e, o.json, false)
 	case "init":
 		return store.Init(paths[0])
 	case "status":
@@ -231,8 +248,11 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		if e = guard.Separate(src, mp); e != nil {
 			return e
 		}
-		if os.Geteuid() == 0 {
-			return errors.New("manage as the unprivileged store owner")
+		if e = doctor(stderr); e != nil {
+			return e
+		}
+		if r, problem := store.Plan(ctx, src, p, false); problem != nil {
+			return inventory(stderr, r, problem, false, false)
 		}
 		if err = store.Init(dir); err != nil {
 			return err
@@ -251,6 +271,9 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 		if cmd == "import" {
 			return nil
 		}
+		if r, problem := s.Compare(ctx, paths[1]); problem != nil {
+			return inventory(stderr, r, problem, false, true)
+		}
 		return mount.Serve(ctx, s, paths[2], o.m)
 	}
 	if err = s.Ready(); err != nil {
@@ -259,6 +282,9 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 	switch cmd {
 	case "mount":
 		return mount.Serve(ctx, s, paths[1], o.m)
+	case "verify":
+		r, e := s.Compare(ctx, paths[1])
+		return inventory(out, r, e, o.json, true)
 	case "check":
 		r, e := s.Check(ctx)
 		if e != nil {
@@ -359,4 +385,25 @@ func doctor(w io.Writer) error {
 	}
 	fmt.Fprintln(w, "Prerequisites found. Run the mount integration test to verify kernel policy.")
 	return nil
+}
+
+func inventory(out io.Writer, r store.Inventory, problem error, jsonMode, verify bool) error {
+	if jsonMode {
+		return errors.Join(problem, json.NewEncoder(out).Encode(r))
+	}
+	fmt.Fprintf(out, "Files: %d, directories: %d, symlinks: %d, extra hard links: %d\n", r.Files, r.Directories, r.Symlinks, r.Hardlinks)
+	fmt.Fprintf(out, "Logical: %s, allocated source data: %s\n", human(r.Logical), human(r.Allocated))
+	if !verify {
+		fmt.Fprintf(out, "Eligible by name, age and size: %s\n", human(r.Eligible))
+	}
+	if r.Estimated {
+		fmt.Fprintf(out, "Estimated unique payload: %s (excludes SQLite overhead and journal, dedup window resets: %d)\n", human(r.Payload), r.WindowResets)
+	}
+	for _, e := range r.Examples {
+		fmt.Fprintln(out, e)
+	}
+	if problem == nil && verify {
+		fmt.Fprintln(out, "OK: source and store agree")
+	}
+	return problem
 }

@@ -144,6 +144,9 @@ func (s *Store) exportNode(ctx context.Context, tmp string, root *os.Root, name 
 // copied in isolation. VACUUM INTO creates a consistent, compact snapshot.
 func (s *Store) Backup(ctx context.Context, dst string) error {
 	return s.stage(dst, func(tmp string) error {
+		if err := guard.LocalStorage(tmp); err != nil {
+			return err
+		}
 		dest := filepath.Join(tmp, dbName)
 		if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", dest); err != nil {
 			return err

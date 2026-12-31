@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -14,11 +15,13 @@ import (
 
 type snapshot struct {
 	store.Stats
-	Live *mount.Health `json:"live,omitempty"`
+	Generated string        `json:"generated_utc"`
+	Live      *mount.Health `json:"live,omitempty"`
 }
 
 func readStatus(path string) (snapshot, error) {
 	var r snapshot
+	r.Generated = time.Now().UTC().Format(time.RFC3339)
 	s, err := store.Inspect(path)
 	if err != nil {
 		return r, err
@@ -55,6 +58,9 @@ func (r snapshot) Mode() string {
 	if r.Live.ReadOnly {
 		return "Read only"
 	}
+	if r.Live.Paused {
+		return "Paused for load"
+	}
 	if r.Live.Running {
 		return "Scanning"
 	}
@@ -86,6 +92,10 @@ Compression         %s saved
 Blocks              %d unique, %d compressed, %d references
 Unlinked inodes     %d
 `, r.Mode(), r.Files, r.Directories, r.Symlinks, human(r.Logical), human(r.Allocated), human(r.Stored), human(r.DedupSaved), human(r.CompressionSaved), r.Objects, r.Compressed, r.Blocks, r.Orphans)
+			fmt.Fprintln(w, "Age since use       Logical data     Files")
+			for _, band := range r.Age {
+				fmt.Fprintf(w, "  %-17s %-16s %d\n", band.Label, human(band.Bytes), band.Files)
+			}
 			if h := r.Live; h != nil {
 				fmt.Fprintf(w, "Cache               %s    %d hits, %d misses\nMount PID           %d\n", human(r.CacheBytes), r.CacheHits, r.CacheMisses, h.PID)
 				if !h.LastScan.IsZero() {
@@ -107,15 +117,15 @@ Unlinked inodes     %d
 	}
 }
 
-var dashboard = template.Must(template.New("status").Funcs(template.FuncMap{"bytes": human}).Parse(`<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ColdFS storage report</title>
-<style>body{background:#f4f7f9;color:#13283b;margin:8vh auto;padding:0 6%;max-width:960px;font:17px/1.55 system-ui}header,section{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}header{border-bottom:1px solid #bdcbd7;margin-bottom:36px}article{background:white;border:1px solid #dae2ea;border-radius:16px;flex:1;min-width:195px;padding:22px}strong{font-size:1.7rem;display:block}b{color:#006553}h1{font-size:1.9rem}progress{width:100%;accent-color:#007c71;height:22px}small{color:#465f73}footer{border-top:1px solid #bdcbd7;margin-top:32px;padding-top:14px}</style>
-<header><h1>ColdFS · Storage report</h1><b>{{.Mode}}</b></header>
-<section><article>Logical size<strong>{{bytes .Logical}}</strong></article><article>Physical allocation<strong>{{bytes .Allocated}}</strong></article><article>Unique payloads<strong>{{bytes .Stored}}</strong></article></section>
-<h2>Block usage</h2><progress aria-label="Compressed blocks" value="{{.Compressed}}" max="{{if .Objects}}{{.Objects}}{{else}}1{{end}}"></progress>
-<p>{{.Compressed}} of {{.Objects}} unique blocks compressed · {{.Blocks}} references</p>
-<section><article>Saved by deduplication<strong>{{bytes .DedupSaved}}</strong></article><article>Saved by compression<strong>{{bytes .CompressionSaved}}</strong></article></section>
-<p>{{.Files}} files · {{.Directories}} directories · {{.Symlinks}} symlinks · {{.Orphans}} unlinked inodes</p>
-{{if .Live}}<p>Cache {{bytes .CacheBytes}} · {{.CacheHits}} hits · {{.CacheMisses}} misses</p>{{if .Live.Error}}<p>Maintenance error {{.Live.Error}}</p>{{end}}{{end}}
-<footer><small>Snapshot. Logical size counts each linked inode once. Allocation includes database overhead and journal files. Payload savings exclude sparse regions.</small></footer></html>`))
+//go:embed dashboard.html
+var page string
+
+var dashboard = template.Must(template.New("status").Funcs(template.FuncMap{
+	"bytes": human,
+	"percent": func(a, b int64) string {
+		if b == 0 {
+			return "0%"
+		}
+		return fmt.Sprintf("%.1f%%", 100*float64(a)/float64(b))
+	},
+}).Parse(page))

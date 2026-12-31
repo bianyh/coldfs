@@ -9,12 +9,21 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/bianyh/coldfs/internal/guard"
 	"golang.org/x/sys/unix"
 )
 
+type AgeBand struct {
+	Label string `json:"label"`
+	Files int64  `json:"files"`
+	Bytes int64  `json:"bytes"`
+}
+
 type Stats struct {
+	Age [4]AgeBand `json:"age_bands"`
+
 	Files            int64  `json:"files"`
 	Directories      int64  `json:"directories"`
 	Symlinks         int64  `json:"symlinks"`
@@ -33,20 +42,74 @@ type Stats struct {
 	CacheBytes       int64  `json:"cache_bytes"`
 }
 
+type totals struct{ objects, refs, compressed, logical, raw, stored int64 }
+
+func readTotals(tx *sql.Tx, recompute bool) (totals, error) {
+	var t totals
+	var present bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='totals')").Scan(&present); err != nil {
+		return t, err
+	}
+	q := "SELECT objects,refs,compressed,logical,raw,stored FROM totals WHERE singleton=1"
+	if recompute || !present {
+		q = `SELECT count(*),coalesce(sum(refs),0),count(*) FILTER(WHERE codec>0),
+   coalesce(sum(refs*raw_size),0),coalesce(sum(raw_size),0),coalesce(sum(length(payload)),0) FROM objects`
+	}
+	err := tx.QueryRow(q).Scan(&t.objects, &t.refs, &t.compressed, &t.logical, &t.raw, &t.stored)
+	return t, err
+}
+
 func (s *Store) Stats() (st Stats, err error) {
+	for i, label := range []string{"< 7 days", "7–30 days", "30–90 days", "90+ days"} {
+		st.Age[i].Label = label
+	}
+	now := time.Now()
 	err = s.view(func(tx *sql.Tx) error {
-		if e := tx.QueryRow(`SELECT count(*) FILTER(WHERE (mode&61440)=32768 AND links>0),
-   count(*) FILTER(WHERE (mode&61440)=16384 AND links>0),
-   count(*) FILTER(WHERE (mode&61440)=40960 AND links>0),
-   coalesce(sum(size) FILTER(WHERE (mode&61440)=32768 AND links>0),0),
-   count(*) FILTER(WHERE links=0) FROM nodes`).Scan(&st.Files, &st.Directories, &st.Symlinks, &st.Logical, &st.Orphans); e != nil {
+		// Age bands stay fixed so reports from different policies are comparable.
+		rows, e := tx.Query(`SELECT CASE WHEN links=0 THEN -1 WHEN mode&61440=16384 THEN -2 WHEN mode&61440=40960 THEN -3
+   WHEN max(last_use,mtime)>? THEN 0 WHEN max(last_use,mtime)>? THEN 1 WHEN max(last_use,mtime)>? THEN 2 ELSE 3 END,
+   count(*),sum(size) FROM nodes GROUP BY 1`, now.Add(-7*day).UnixNano(), now.Add(-30*day).UnixNano(), now.Add(-90*day).UnixNano())
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var band int
+			var count, size int64
+			if e = rows.Scan(&band, &count, &size); e != nil {
+				return e
+			}
+			switch band {
+			case -1:
+				st.Orphans = count
+			case -2:
+				st.Directories = count
+			case -3:
+				st.Symlinks = count
+			default:
+				st.Files += count
+				st.Logical += size
+				st.Age[band].Files = count
+				st.Age[band].Bytes = size
+			}
+		}
+		if e = rows.Err(); e != nil {
 			return e
 		}
 		if e := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM state WHERE name='import')").Scan(&st.Importing); e != nil {
 			return e
 		}
-		return tx.QueryRow(`SELECT count(*),coalesce(sum(refs),0),count(*) FILTER(WHERE codec>0),
-   coalesce(sum((refs-1)*raw_size),0),coalesce(sum(raw_size-length(payload)),0),coalesce(sum(length(payload)),0) FROM objects`).Scan(&st.Objects, &st.Blocks, &st.Compressed, &st.DedupSaved, &st.CompressionSaved, &st.Stored)
+		tot, e := readTotals(tx, false)
+		if e != nil {
+			return e
+		}
+		st.Objects = tot.objects
+		st.Blocks = tot.refs
+		st.Compressed = tot.compressed
+		st.DedupSaved = tot.logical - tot.raw
+		st.CompressionSaved = tot.raw - tot.stored
+		st.Stored = tot.stored
+		return nil
 	})
 	if err != nil {
 		return
@@ -61,11 +124,7 @@ func (s *Store) Stats() (st Stats, err error) {
 		}
 		st.Allocated += fi.Sys().(*syscall.Stat_t).Blocks * 512
 	}
-	s.cache.mu.Lock()
-	st.CacheHits = s.cache.hits
-	st.CacheMisses = s.cache.misses
-	st.CacheBytes = s.cache.used
-	s.cache.mu.Unlock()
+	st.CacheHits, st.CacheMisses, st.CacheBytes = s.CacheUsage()
 	return
 }
 
@@ -82,6 +141,17 @@ func checkStructure(ctx context.Context, tx *sql.Tx) error {
 	}
 	if integrity != "ok" {
 		return fmt.Errorf("%w: sqlite: %s", ErrCorrupt, integrity)
+	}
+	recorded, err := readTotals(tx, false)
+	if err != nil {
+		return err
+	}
+	actual, err := readTotals(tx, true)
+	if err != nil {
+		return err
+	}
+	if recorded != actual {
+		return fmt.Errorf("%w: aggregate counters disagree", ErrCorrupt)
 	}
 	for _, test := range []struct{ desc, query string }{
 		{"foreign key", "SELECT 1 FROM pragma_foreign_key_check LIMIT 1"},
@@ -153,6 +223,14 @@ func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) er
 	if n.Kind() != unix.S_IFREG {
 		return syscall.EINVAL
 	}
+	var file *os.File
+	if sparse {
+		var ok bool
+		file, ok = w.(*os.File)
+		if !ok {
+			return syscall.EINVAL
+		}
+	}
 	var pos int64
 	gap := func(size int64) error {
 		if size < 0 {
@@ -162,7 +240,7 @@ func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) er
 			return nil
 		}
 		if sparse {
-			_, err := w.(io.Seeker).Seek(size, io.SeekCurrent)
+			_, err := file.Seek(size, io.SeekCurrent)
 			return err
 		}
 		var zero [32768]byte
@@ -209,7 +287,7 @@ func (s *Store) Stream(ctx context.Context, n Node, w io.Writer, sparse bool) er
 		return err
 	}
 	if sparse {
-		return w.(*os.File).Truncate(n.Size)
+		return file.Truncate(n.Size)
 	}
 	return gap(n.Size - pos)
 }

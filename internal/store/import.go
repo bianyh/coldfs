@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -98,12 +97,8 @@ func (s *Store) Import(ctx context.Context, src string, opt ImportOptions) error
 	if err = guard.Separate(root, s.Dir); err != nil {
 		return err
 	}
-	for _, marker := range []string{"cold-v1", dbName} {
-		if _, e := os.Lstat(filepath.Join(root, marker)); e == nil {
-			return errors.New("cannot import a store as plain data; export it first")
-		} else if !os.IsNotExist(e) {
-			return e
-		}
+	if err = checkSource(root); err != nil {
+		return err
 	}
 	disk, err := s.space()
 	if err != nil {

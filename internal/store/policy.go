@@ -24,20 +24,21 @@ type Tier struct {
 	Level int     `json:"level"`
 }
 type Policy struct {
-	Tiers        []Tier   `json:"tiers"`
-	MinKiB       int64    `json:"min_kib"`
-	MinGain      int      `json:"min_gain_percent"`
-	HotOpens     int      `json:"hot_opens"`
-	Exclude      []string `json:"exclude_names"`
-	Pressure     bool     `json:"pressure"`
-	ReserveMiB   int64    `json:"reserve_mib"`
-	MiBPerSecond int      `json:"mib_per_second"`
-	Interval     int      `json:"interval_seconds"`
-	CacheMiB     int64    `json:"cache_mib"`
+	PauseUnderLoad bool     `json:"pause_under_load"`
+	Tiers          []Tier   `json:"tiers"`
+	MinKiB         int64    `json:"min_kib"`
+	MinGain        int      `json:"min_gain_percent"`
+	HotOpens       int      `json:"hot_opens"`
+	Exclude        []string `json:"exclude_names"`
+	Pressure       bool     `json:"pressure"`
+	ReserveMiB     int64    `json:"reserve_mib"`
+	MiBPerSecond   int      `json:"mib_per_second"`
+	Interval       int      `json:"interval_seconds"`
+	CacheMiB       int64    `json:"cache_mib"`
 }
 
 func DefaultPolicy() Policy {
-	return Policy{Tiers: []Tier{{7, 1}, {30, 6}, {90, 12}}, MinKiB: 1024, MinGain: 10, HotOpens: 3,
+	return Policy{PauseUnderLoad: true, Tiers: []Tier{{7, 1}, {30, 6}, {90, 12}}, MinKiB: 1024, MinGain: 10, HotOpens: 3,
 		Exclude:  []string{"*.db", "*.db-*", "*.sqlite", "*.sqlite3", "*.sqlite-*", "*.sqlite3-*", "*.qcow2", "*.vmdk", "*.vdi", "*.swap", "*.swp"},
 		Pressure: true, ReserveMiB: 512, MiBPerSecond: 32, Interval: 21600, CacheMiB: 64}
 }
@@ -106,7 +107,9 @@ func (p Policy) tier(n Node, now int64, util int) int {
 }
 
 type ScanOptions struct {
-	DryRun bool
+	Background bool
+	Paused     func(bool)
+	DryRun     bool
 	// Restore accepts an inode, or Root for the entire store. It expands
 	// unique objects in place and keeps all aliases and logical bytes.
 	Restore  uint64
@@ -133,8 +136,11 @@ type storageInfo struct {
 }
 
 func (s *Store) space() (storageInfo, error) {
+	return spaceAt(s.Dir)
+}
+func spaceAt(path string) (storageInfo, error) {
 	var st unix.Statfs_t
-	if err := unix.Statfs(s.Dir, &st); err != nil {
+	if err := unix.Statfs(path, &st); err != nil {
 		return storageInfo{}, err
 	}
 	if st.Blocks == 0 {
@@ -144,8 +150,8 @@ func (s *Store) space() (storageInfo, error) {
 }
 
 type plan struct {
-	id                                    int64
-	codec, attempted, stored, raw, target int
+	id                            int64
+	codec, attempted, raw, target int
 }
 type selection struct {
 	p       Policy
@@ -155,7 +161,7 @@ type selection struct {
 }
 
 func (s *Store) batch(after, stop int64, restore uint64) ([]plan, error) {
-	query := "SELECT id,codec,attempted,length(payload),raw_size FROM objects WHERE id>? AND id<=?"
+	query := "SELECT id,codec,attempted,raw_size FROM objects WHERE id>? AND id<=?"
 	args := []any{after, stop}
 	if restore != 0 {
 		query += " AND codec>0"
@@ -172,7 +178,7 @@ func (s *Store) batch(after, stop int64, restore uint64) ([]plan, error) {
 	var batch []plan
 	for rows.Next() {
 		var x plan
-		if err = rows.Scan(&x.id, &x.codec, &x.attempted, &x.stored, &x.raw); err != nil {
+		if err = rows.Scan(&x.id, &x.codec, &x.attempted, &x.raw); err != nil {
 			return nil, err
 		}
 		batch = append(batch, x)
@@ -326,9 +332,12 @@ func (s *Store) Scan(ctx context.Context, p Policy, opt ScanOptions) (report Sca
 	if err = s.db.QueryRow("SELECT coalesce(max(id),0) FROM objects").Scan(&stop); err != nil {
 		return
 	}
-	next := time.Now()
+	limit := limiter{rate: p.MiBPerSecond, adaptive: opt.Background && p.PauseUnderLoad, paused: opt.Paused}
 	for last < stop {
 		if err = ctx.Err(); err != nil {
+			return
+		}
+		if err = limit.wait(ctx, 0); err != nil {
 			return
 		}
 		items, e := s.batch(last, stop, opt.Restore)
@@ -363,15 +372,8 @@ func (s *Store) Scan(ctx context.Context, p Policy, opt ScanOptions) (report Sca
 			if opt.DryRun {
 				continue
 			}
-			if p.MiBPerSecond > 0 {
-				if wait := time.Until(next); wait > 0 {
-					select {
-					case <-ctx.Done():
-						return report, ctx.Err()
-					case <-time.After(wait):
-					}
-				}
-				next = time.Now().Add(time.Duration(x.raw) * time.Second / time.Duration(p.MiBPerSecond<<20))
+			if err = limit.wait(ctx, x.raw); err != nil {
+				return
 			}
 			disk, e := s.space()
 			if e != nil {
@@ -399,6 +401,13 @@ func (s *Store) Scan(ctx context.Context, p Policy, opt ScanOptions) (report Sca
 				report.Compressed++
 			}
 		}
+	}
+	if opt.Restore != 0 && !opt.DryRun {
+		now := time.Now().UnixNano()
+		err = s.update(func(tx *sql.Tx) error {
+			_, e := tx.Exec("UPDATE nodes SET last_use=?,hits=0 WHERE (mode&61440)=32768 AND (?=1 OR ino=?)", now, opt.Restore, opt.Restore)
+			return e
+		})
 	}
 	return
 }

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -77,6 +78,9 @@ func syncDir(p string) error {
 func Init(path string) error {
 	dir, err := guard.Path(path, true)
 	if err != nil {
+		return err
+	}
+	if err = guard.LocalStorage(filepath.Dir(dir)); err != nil {
 		return err
 	}
 	if err = os.Mkdir(dir, 0700); err != nil {
@@ -150,6 +154,9 @@ func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = guard.LocalStorage(dir); err != nil {
+		return nil, err
+	}
 	if err = guard.SecureDir(dir); err != nil {
 		return nil, err
 	}
@@ -204,7 +211,7 @@ func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
 	if app != applicationID || ver != schemaVersion || journal != "wal" {
 		return nil, fmt.Errorf("not a supported ColdFS v2 store (app=%x version=%d journal=%q)", app, ver, journal)
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(BlockSize), zstd.WithDecodeAllCapLimit(true))
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(min(4, runtime.GOMAXPROCS(0))), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(BlockSize), zstd.WithDecodeAllCapLimit(true))
 	if err != nil {
 		return nil, err
 	}
