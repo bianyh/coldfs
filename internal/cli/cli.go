@@ -31,6 +31,7 @@ Usage: coldfs COMMAND [options] [paths]
   scan STORE                 apply the age and access policy offline
   restore STORE FILE         promote the file's blocks to raw (--all for all files)
   status STORE               disk usage, sharing and live mount statistics
+  gc STORE                   reclaim unlinked inodes offline
   check STORE                validate SQLite, namespace, references and every digest
   backup STORE NEW_STORE     create and verify an independent compact snapshot
   export STORE NEW_DIR       reconstruct the tree without FUSE
@@ -162,7 +163,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 	if cmd == "--version" {
 		cmd = "version"
 	}
-	need, ok := map[string]int{"version": 0, "unmount": 1, "doctor": 0, "policy": 0, "init": 1, "plan": 1, "verify": 2, "import": 2, "mount": 2, "manage": 3, "scan": 1, "restore": 2, "status": 1, "check": 1, "backup": 2, "export": 2, "cat": 2, "ls": 1}[cmd]
+	need, ok := map[string]int{"version": 0, "unmount": 1, "doctor": 0, "policy": 0, "init": 1, "plan": 1, "verify": 2, "import": 2, "mount": 2, "manage": 3, "scan": 1, "restore": 2, "status": 1, "check": 1, "gc": 1, "backup": 2, "export": 2, "cat": 2, "ls": 1}[cmd]
 	if !ok {
 		return fmt.Errorf("unknown command %q (see coldfs --help)", cmd)
 	}
@@ -285,6 +286,8 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer, version stri
 	case "verify":
 		r, e := s.Compare(ctx, paths[1])
 		return inventory(out, r, e, o.json, true)
+	case "gc":
+		return s.Reap(ctx)
 	case "check":
 		r, e := s.Check(ctx)
 		if e != nil {

@@ -94,6 +94,22 @@ func (m *service) maintenance(ctx context.Context) {
 	}
 }
 
+func (m *service) collect(ctx context.Context) {
+	retry := time.NewTicker(time.Minute)
+	defer retry.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.s.Garbage():
+		case <-retry.C:
+		}
+		if err := m.s.Reap(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("reclaim unlinked files: %v", err)
+		}
+	}
+}
+
 func (m *service) flushLoop(ctx context.Context) {
 	tick := time.NewTicker(3 * time.Second)
 	defer tick.Stop()
@@ -185,7 +201,7 @@ func Serve(ctx context.Context, s *store.Store, point string, opt Options) error
 		return err
 	}
 	if !opt.ReadOnly {
-		if err = s.Reap(); err != nil {
+		if err = s.Reap(ctx); err != nil {
 			return err
 		}
 	}
@@ -221,6 +237,7 @@ func Serve(ctx context.Context, s *store.Store, point string, opt Options) error
 	wg.Go(func() { m.report(workerCtx) })
 	if !opt.ReadOnly {
 		wg.Go(func() { m.flushLoop(workerCtx) })
+		wg.Go(func() { m.collect(workerCtx) })
 		if !opt.NoScan {
 			wg.Go(func() { m.maintenance(workerCtx) })
 		}
@@ -244,5 +261,8 @@ func Serve(ctx context.Context, s *store.Store, point string, opt Options) error
 	}
 	cancel()
 	wg.Wait()
-	return s.FlushAccess()
+	if opt.ReadOnly {
+		return nil
+	}
+	return s.FinishMount()
 }

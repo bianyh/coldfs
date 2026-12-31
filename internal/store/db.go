@@ -51,6 +51,7 @@ type Store struct {
 	life     sync.Mutex
 	refs     map[uint64]reference
 	pending  map[uint64]use
+	gcNeeded chan struct{}
 	scanMu   sync.Mutex
 	readonly bool
 }
@@ -215,7 +216,7 @@ func open(path string, cacheBytes int64, ro bool) (s *Store, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s = &Store{Dir: dir, db: db, lock: lock, decoder: dec, cache: newCache(cacheBytes), refs: make(map[uint64]reference), pending: make(map[uint64]use), readonly: ro}
+	s = &Store{Dir: dir, db: db, lock: lock, decoder: dec, cache: newCache(cacheBytes), refs: make(map[uint64]reference), gcNeeded: make(chan struct{}, 1), pending: make(map[uint64]use), readonly: ro}
 	return s, nil
 }
 
@@ -296,26 +297,78 @@ func (s *Store) Ready() error {
 	return nil
 }
 
-// Reap removes unlinked inodes left by a crashed process. Only call it
-// before serving the first request. Each deletion is its own transaction.
-func (s *Store) Reap() error {
+// Reclamation is signalled by Forget/Release without waiting for disk I/O.
+// The durable work queue is the partial index of unnamed inodes.
+func (s *Store) notifyGC() {
+	select {
+	case s.gcNeeded <- struct{}{}:
+	default:
+	}
+}
+func (s *Store) Garbage() <-chan struct{} { return s.gcNeeded }
+
+// Reap bounds each transaction even if a file spans many gigabytes. Once
+// unlinked and unreferenced, an inode cannot acquire another handle or name.
+func (s *Store) Reap(ctx context.Context) error {
+	var after uint64 = Root
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var id uint64
-		err := s.db.QueryRow("SELECT ino FROM nodes WHERE links=0 AND ino>1 LIMIT 1").Scan(&id)
+		err := s.db.QueryRow("SELECT ino FROM nodes WHERE links=0 AND ino>? ORDER BY ino LIMIT 1", after).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if err = s.reap(id); err != nil {
-			return err
+		after = id
+		s.life.Lock()
+		_, busy := s.refs[id]
+		s.life.Unlock()
+		if busy {
+			continue
+		}
+		done := false
+		for !done {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			err = s.update(func(tx *sql.Tx) error {
+				const batch = 32
+				r, e := tx.Exec(`DELETE FROM blocks WHERE ino=? AND idx IN
+     (SELECT idx FROM blocks WHERE ino=? LIMIT ?)
+     AND EXISTS(SELECT 1 FROM nodes WHERE ino=? AND links=0)`, id, id, batch, id)
+				if e != nil {
+					return e
+				}
+				count, e := r.RowsAffected()
+				if e != nil {
+					return e
+				}
+				if count == batch {
+					return nil
+				}
+				done = true
+				_, e = tx.Exec("DELETE FROM nodes WHERE links=0 AND ino=? AND ino>1", id)
+				return e
+			})
+			if err != nil {
+				return err
+			}
 		}
 	}
 }
-func (s *Store) reap(id uint64) error {
-	return s.update(func(tx *sql.Tx) error {
-		_, err := tx.Exec("DELETE FROM nodes WHERE links=0 AND ino=? AND ino>1", id)
+
+// FinishMount runs after all kernel handlers and maintenance have stopped.
+// Linux does not guarantee a separate FORGET notification on unmount.
+func (s *Store) FinishMount() error {
+	if err := s.FlushAccess(); err != nil {
 		return err
-	})
+	}
+	s.life.Lock()
+	clear(s.refs)
+	s.life.Unlock()
+	return s.Reap(context.Background())
 }

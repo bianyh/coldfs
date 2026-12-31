@@ -111,6 +111,7 @@ func TestSharingAndOpenUnlink(t *testing.T) {
 	content(t, s, n.ID, data)
 	must(t, s.Drop(b, false, 1))
 	must(t, s.Drop(b, true, 0))
+	must(t, s.Reap(t.Context()))
 	if _, err = s.Stat(b); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}

@@ -86,6 +86,9 @@ func TestKernelReferences(t *testing.T) {
 		t.Fatal(attr)
 	}
 	f.Release(nil, &fuse.ReleaseIn{InHeader: h})
+	if err := f.s.Reap(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if got := f.GetAttr(nil, &fuse.GetAttrIn{InHeader: h}, &attr); got != fuse.ENOENT {
 		t.Fatal(got)
 	}

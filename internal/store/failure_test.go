@@ -137,3 +137,33 @@ func TestResumeCommittedPrefix(t *testing.T) {
 	_, err = s.Compare(t.Context(), root)
 	must(t, err)
 }
+
+func TestReclamationDoesNotDeleteOpenOrSharedData(t *testing.T) {
+	s := fresh(t)
+	id := file(t, s, "large")
+	other := file(t, s, "other")
+	block := bytes.Repeat([]byte{'a'}, BlockSize)
+	must(t, s.Write(id, bytes.Repeat(block, 70), 0))
+	must(t, s.Write(other, block, 0))
+	must(t, s.Hold(id, true, false))
+	must(t, s.Remove(Root, "large", false))
+	must(t, s.Reap(t.Context()))
+	n, err := s.Stat(id)
+	must(t, err)
+	if n.Size != 70*BlockSize {
+		t.Fatal(n)
+	}
+	must(t, s.Drop(id, true, 0))
+	if err = s.Hold(id, true, false); !errors.Is(err, syscall.ENOENT) {
+		t.Fatal(err)
+	}
+	must(t, s.Reap(t.Context()))
+	content(t, s, other, block)
+	stats, err := s.Stats()
+	must(t, err)
+	if stats.Objects != 1 || stats.Orphans != 0 || stats.Blocks != 1 {
+		t.Fatal(stats)
+	}
+	_, err = s.Check(t.Context())
+	must(t, err)
+}

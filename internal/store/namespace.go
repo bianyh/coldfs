@@ -255,17 +255,16 @@ func (s *Store) removing(fn func(*sql.Tx) (Node, error)) error {
 		if n.ID == 0 || n.Links != 1 {
 			return nil
 		}
-		if r := s.refs[n.ID]; r.lookups > 0 || r.opens > 0 {
-			orphan = n.ID
-			return nil
-		}
-		_, err = tx.Exec("DELETE FROM nodes WHERE ino=? AND links=0", n.ID)
-		return err
+		orphan = n.ID
+		return nil
 	})
 	if err == nil && orphan > 0 {
-		r := s.refs[orphan]
-		r.orphan = true
-		s.refs[orphan] = r
+		if r, ok := s.refs[orphan]; ok {
+			r.orphan = true
+			s.refs[orphan] = r
+		} else {
+			s.notifyGC()
+		}
 	}
 	return err
 }
@@ -414,8 +413,12 @@ func (s *Store) Hold(id uint64, open, lookup bool) error {
 	defer s.life.Unlock()
 	r, ok := s.refs[id]
 	if !ok {
-		if _, err := s.Stat(id); err != nil {
+		n, err := s.Stat(id)
+		if err != nil {
 			return err
+		}
+		if n.Links == 0 {
+			return syscall.ENOENT
 		}
 	}
 	if open {
@@ -442,7 +445,7 @@ func (s *Store) Drop(id uint64, open bool, lookups uint64) error {
 		delete(s.refs, id)
 		if r.orphan {
 			delete(s.pending, id)
-			return s.reap(id)
+			s.notifyGC()
 		}
 	} else {
 		s.refs[id] = r
