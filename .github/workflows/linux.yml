@@ -34,3 +34,5 @@ jobs:
           bin/coldfs doctor
       - name: Real FUSE application and crash tests
         run: make integration
+      - name: Live tiering and concurrent FUSE workload
+        run: make stress

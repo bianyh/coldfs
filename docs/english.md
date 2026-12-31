@@ -35,4 +35,4 @@ The default policy scans on mount and then every six hours after completion. It 
 
 Supports files, directories, links, sparse ranges, local locks, user xattrs and executable mappings. The daemon does not provide multi-user isolation, set-ID, ACLs, special files or transparent handling for every POSIX extension. Use local storage with reliable locking. Do not use ColdFS for a boot or system volume, databases, VM disks, network filesystems or the only copy of valuable data.
 
-Run `make test`, `make race` and `make integration` for the offline, race and real mount suites. See [the format notes](format.md) and [security boundaries](../SECURITY.md).
+Run `make test`, `make race`, `make integration` and `make stress` for the offline, race, real mount and concurrent workload suites. See [the format notes](format.md) and [security boundaries](../SECURITY.md).

@@ -14,6 +14,7 @@ coverage.*
 /report.html
 /coldfs-bench-*/
 /coldfs-integration-*/
+/coldfs-stress-*/
 *.db
 *.db-*
 *.sock

@@ -42,8 +42,9 @@ def is_mounted(view):
 
 
 @contextlib.contextmanager
-def mounted(store, view, *flags):
-    proc = subprocess.Popen([BINARY, "mount", store, view, *flags])
+def mounted(store, view, *flags, source=None):
+    command = ["mount"] if source is None else ["manage", source]
+    proc = subprocess.Popen([BINARY, *command, store, view, *flags])
 
     def ready():
         if proc.poll() is not None:
@@ -51,7 +52,7 @@ def mounted(store, view, *flags):
         return is_mounted(view) and status(store).get("live")
 
     try:
-        eventually(ready)
+        eventually(ready, 90 if source else 20)
         yield proc
     finally:
         if is_mounted(view):
@@ -179,7 +180,10 @@ def run(base):
     cli("init", store)
     cli("import", store, source)
     cli("verify", store, source)
-    opts = ["--days", "0", "--min-kib", "0"]
+    # Resource pressure on a shared CI runner should not suspend this test.
+    policy = base / "policy.json"
+    policy.write_text(json.dumps({"pause_under_load": False}))
+    opts = ["--days", "0", "--min-kib", "0", "--config", policy]
     print("Checking background maintenance", flush=True)
     with mounted(store, view, *opts, "--interval", "1") as proc:
         eventually(lambda: status(store)["live"]["last_report"]["compressed"] > 0, 60)
