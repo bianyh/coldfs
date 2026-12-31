@@ -337,6 +337,16 @@ func (s *Store) Reap(ctx context.Context) error {
 			}
 			err = s.update(func(tx *sql.Tx) error {
 				const batch = 32
+				// A corrupt link count could otherwise let us commit several
+				// batches before a foreign key stops the final inode deletion.
+				var named bool
+				if e := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE child=?)
+					OR EXISTS(SELECT 1 FROM entries WHERE parent=?)`, id, id).Scan(&named); e != nil {
+					return e
+				}
+				if named {
+					return fmt.Errorf("%w: inode %d has zero links but is still in the namespace", ErrCorrupt, id)
+				}
 				r, e := tx.Exec(`DELETE FROM blocks WHERE ino=? AND idx IN
      (SELECT idx FROM blocks WHERE ino=? LIMIT ?)
      AND EXISTS(SELECT 1 FROM nodes WHERE ino=? AND links=0)`, id, id, batch, id)

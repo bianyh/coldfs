@@ -138,6 +138,25 @@ func TestResumeCommittedPrefix(t *testing.T) {
 	must(t, err)
 }
 
+func TestReapRejectsInconsistentLinkCount(t *testing.T) {
+	s := fresh(t)
+	id := file(t, s, "keep")
+	// More than two GC batches must survive the failed reclamation.
+	data := bytes.Repeat([]byte{7}, 70*BlockSize)
+	must(t, s.Write(id, data, 0))
+	_, err := s.db.Exec("UPDATE nodes SET links=0 WHERE ino=?", id)
+	must(t, err)
+	if err = s.Reap(t.Context()); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("reclaimed a named inode: %v", err)
+	}
+	content(t, s, id, data)
+	var blocks int
+	must(t, s.db.QueryRow("SELECT count(*) FROM blocks WHERE ino=?", id).Scan(&blocks))
+	if blocks != 70 {
+		t.Fatalf("expected 70 intact blocks, got %d", blocks)
+	}
+}
+
 func TestReclamationDoesNotDeleteOpenOrSharedData(t *testing.T) {
 	s := fresh(t)
 	id := file(t, s, "large")
