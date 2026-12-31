@@ -1,10 +1,10 @@
 # ColdFS
 
-[![Linux CI](https://github.com/bianyh/coldfs/actions/workflows/linux.yml/badge.svg)](https://github.com/bianyh/coldfs/actions/workflows/linux.yml) [![MIT](https://img.shields.io/badge/license-MIT-00695f)](LICENSE)
+[![Linux CI](https://github.com/bianyh/coldfs/actions/workflows/linux.yml/badge.svg)](https://github.com/bianyh/coldfs/actions/workflows/linux.yml) [![Desktop CI](https://github.com/bianyh/coldfs/actions/workflows/desktop.yml/badge.svg)](https://github.com/bianyh/coldfs/actions/workflows/desktop.yml) [![MIT](https://img.shields.io/badge/license-MIT-00695f)](LICENSE)
 
-ColdFS 是一个面向 **Linux 单用户数据目录** 的透明压缩文件系统。后台根据访问记录分级压缩，应用通过挂载目录直接读写文件。每次读取只解压需要的块，写入只替换涉及的块。同一存储库中重复的数据块只保存一份。
+ColdFS 是一个面向 **单用户本地数据目录** 的透明压缩文件系统。后台根据访问记录分级压缩，应用通过挂载目录直接读写文件。每次读取只解压需要的块，写入只替换涉及的块。同一存储库中重复的数据块只保存一份。
 
-[English](docs/english.md) · [运维与恢复](docs/operations.md) · [格式与一致性](docs/format.md) · [测试与局限](docs/testing.md) · [安全边界](SECURITY.md)
+[English](docs/english.md) · [Windows 和 macOS](docs/platforms.md) · [按目标回收空间](docs/reclaim.md) · [运维与恢复](docs/operations.md) · [格式与一致性](docs/format.md) · [测试与局限](docs/testing.md) · [安全边界](SECURITY.md)
 
 > 当前版本适合小规模试用和验证。请保留独立、可恢复的备份。尚未经过长期生产运行或独立审计。请勿用作系统盘、数据库、虚拟机磁盘或重要数据的唯一副本。
 
@@ -15,10 +15,21 @@ ColdFS 是一个面向 **Linux 单用户数据目录** 的透明压缩文件系�
 - 支持本机文件锁、共享内存映射读写和动态库加载。挂载测试会直接执行压缩的 Python 解释器，导入同一挂载点中的 Python 模块和原生扩展。
 - 首次访问有额外开销，重复访问可命中缓存。参见[应用启动、4 KiB 随机读取和磁盘占用实测](docs/testing.md)。
 - 对高频小写入较重的工作负载，请先实测。每次 FUSE 写请求都提交 SQLite 事务。压缩包、视频、随机数据和部分模型权重可能几乎没有压缩收益。
+- [按目标回收空间](docs/reclaim.md)时以共享块最近一次被使用的时间排序，可先试算有效载荷收益，也可以设定磁盘可用空间目标。
 
-## 构建
+## 平台
 
-建议使用 Linux 6.1 或更高版本、本地文件系统、Go 1.26.x、C 编译器和 Make。挂载需要 `/dev/fuse`、`fusermount3` 及系统授权。无需安装 SQLite 或 Zstd 开发包。Python 3.10+、SQLite 3.37+ 和系统 libzstd 用于测试及独立救援工具。
+| 平台 | 已验证范围 |
+| --- | --- |
+| Linux x86-64 | [真实 FUSE 读写、压缩程序及原生依赖、压力和恢复](https://github.com/bianyh/coldfs/actions/runs/52937282583) |
+| Windows x64 | [NTFS、WinFsp 盘符、压缩 EXE 和 DLL、只读挂载、异常结束和重挂载](https://github.com/bianyh/coldfs/actions/runs/52937282567/job/163894457637) |
+| macOS ARM64 | [APFS 离线操作、备份恢复与文件系统回调](https://github.com/bianyh/coldfs/actions/runs/52937282567/job/163894457241)，实际 macFUSE 挂载仍属实验性 |
+
+上表链接对应版本 `645123f`。平台能力和限制见[安装与验证](docs/platforms.md)。下文中的挂载示例和 POSIX 特性以 Linux 为准。
+
+## Linux 构建
+
+建议使用 Linux 6.1 或更高版本、本地文件系统、Go 1.26.12、C 编译器和 Make。挂载需要 `/dev/fuse`、`fusermount3` 及系统授权。无需安装 SQLite 或 Zstd 开发包。Python 3.10+、SQLite 3.37+ 和系统 libzstd 用于测试及独立救援工具。
 
 ```sh
 git clone https://github.com/bianyh/coldfs.git
@@ -106,6 +117,8 @@ coldfs status STORE --watch 5          # 终端实时面板
 coldfs status STORE --html > report.html
 coldfs unmount VIEW
 coldfs scan STORE --dry-run
+coldfs reclaim STORE --save-mib 512 --dry-run   # 试算减少 512 MiB 的有效载荷
+coldfs reclaim STORE --free-mib 20480           # 实际执行，目标为卷上可用 20 GiB
 coldfs restore STORE /dir/file         # 在存储库中展开该文件的数据块
 coldfs restore STORE --all
 coldfs ls STORE /dir

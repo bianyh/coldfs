@@ -14,7 +14,7 @@ make bench-mount
 python3 scripts/benchmark.py --mib 256
 ```
 
-- 需要 Go 1.26.x、C 编译器、Linux、Make、Python 3.10+、SQLite 3.37+、libzstd。默认使用 CGO 编译项目锁定的 SQLite，并禁用动态加载 SQLite 扩展。
+- 需要 Go 1.26.12、C 编译器、Linux、Make、Python 3.10+、SQLite 3.37+、libzstd。默认使用 CGO 编译项目锁定的 SQLite，并禁用动态加载 SQLite 扩展。
 - 集成测试以普通用户调用 `fusermount3`，临时测试盘请留出至少 1 GiB 空间，支持目录锁、user xattr、稀疏文件及执行程序。测试中会创建一个有空洞的 4 GiB 文件。测试会强制结束自己创建的挂载进程。
 - 单元测试包含确定性随机写入和截断、硬链接和匿名打开文件、重命名交换、稀疏孔洞、重复块写时分离、压缩竞态、低收益跳过、热度提升、扫描取消、校验失败、SQLite 容量上限、事务回滚、批量导入断点、系统路径和还原工具。
 - `go test -tags sqlite_omit_load_extension -run '^$' -bench BenchmarkRead -count=3 ./internal/store` 直接测量存储引擎，分别覆盖在单块中反复读取不同的 4 KiB 页和跨越缓存容量的顺序读取。该测试不经过 FUSE。
